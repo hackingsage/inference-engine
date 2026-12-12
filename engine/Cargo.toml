@@ -10,6 +10,13 @@ memmap2 = "0.9"     # map the model file into memory instead of reading 1+ GB in
 rayon = "1"         # data-parallel loops (matmul rows, attention heads) without hand-rolled thread pools
 serde = { version = "1", features = ["derive"] }  # JSON for the engine <-> gateway protocol
 serde_json = "1"
+ash = { version = "0.38", optional = true }  # raw Vulkan bindings; loads vulkan-1.dll at runtime (book, Part V)
+
+[build-dependencies]
+naga = { version = "31", optional = true, features = ["glsl-in", "spv-out"] }  # GLSL -> SPIR-V in build.rs, no Vulkan SDK needed
+
+[features]
+vulkan = ["dep:ash", "dep:naga"]  # GPU prototype: `engine gpu-info`, `engine gpu-test`. Off by default.
 
 [profile.release]
 debug = "line-tables-only"  # keep symbols so profilers (samply, VTune) can show function names

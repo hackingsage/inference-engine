@@ -6,12 +6,15 @@
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
 //!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070]   serve the TCP protocol for the Go gateway
+//!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
 //! Common options: --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
 mod bench;
 mod generate;
 mod gguf;
+#[cfg(feature = "vulkan")]
+mod gpu;
 mod model;
 mod ops;
 mod quant;
@@ -81,6 +84,13 @@ fn run() -> Result<()> {
     if let Some(n) = args.get("threads") {
         let n: usize = n.parse().map_err(|_| "--threads must be a number")?;
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+    }
+
+    #[cfg(feature = "vulkan")]
+    match args.cmd.as_str() {
+        "gpu-info" => return gpu::info(),
+        "gpu-test" => return gpu::test(Path::new(args.req("model")?)),
+        _ => {}
     }
 
     let t0 = Instant::now();
