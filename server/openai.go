@@ -26,6 +26,7 @@ type Server struct {
 	maxToken int
 
 	requests, failures, rejected, tokens atomic.Int64
+	ttft, duration, queueWait            histogram // latency distributions for /metrics
 }
 
 // StopList accepts OpenAI's `stop`, which may be a string or an array of strings.
@@ -98,6 +99,7 @@ func or[T any](p *T, def T) T {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	arrived := time.Now()
 	s.requests.Add(1)
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // untrusted input: cap the body size
 	var req ChatRequest
@@ -122,6 +124,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Wait for the engine (it runs one sequence at a time). Full queue -> 429 so clients back off.
 	release, err := s.gate.Acquire(r.Context())
+	s.queueWait.Observe(time.Since(arrived)) // includes rejections: a 429 waited ~0 s
 	if err != nil {
 		s.rejected.Add(1)
 		if errors.Is(err, errQueueFull) {
@@ -131,6 +134,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return // otherwise the client already left
 	}
 	defer release()
+	defer func() { s.duration.Observe(time.Since(arrived)) }() // admitted requests only
 
 	ereq := EngineRequest{
 		Prompt:      prompt,
@@ -143,20 +147,25 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	resp := ChatResponse{ID: newID(), Created: time.Now().Unix(), Model: s.model}
 
 	if req.Stream {
-		s.streamChat(w, r.Context(), ereq, filter, resp)
+		s.streamChat(w, r.Context(), arrived, ereq, filter, resp)
 	} else {
-		s.blockingChat(w, r.Context(), ereq, filter, resp)
+		s.blockingChat(w, r.Context(), arrived, ereq, filter, resp)
 	}
 }
 
 // run drives one generation and reports each safe-to-send text piece to emit.
-func (s *Server) run(ctx context.Context, ereq EngineRequest, f *stopFilter, emit func(string)) (string, Usage, error) {
-	pieces, stopped := 0, false
+// arrived is when the HTTP request came in, so TTFT includes queueing, as the client feels it.
+func (s *Server) run(ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, emit func(string)) (string, Usage, error) {
+	pieces, stopped, sentFirst := 0, false, false
 	start := time.Now()
 	final, err := s.engine.Generate(ctx, ereq, func(tok string) bool {
 		pieces++
 		out, hit := f.Push(tok)
 		if out != "" {
+			if !sentFirst {
+				sentFirst = true
+				s.ttft.Observe(time.Since(arrived))
+			}
 			emit(out)
 		}
 		stopped = hit
@@ -184,9 +193,9 @@ func (s *Server) run(ctx context.Context, ereq EngineRequest, f *stopFilter, emi
 	return reason, Usage{final.PromptTokens, completion, final.PromptTokens + completion}, nil
 }
 
-func (s *Server) blockingChat(w http.ResponseWriter, ctx context.Context, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
+func (s *Server) blockingChat(w http.ResponseWriter, ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
 	var text []byte
-	reason, usage, err := s.run(ctx, ereq, f, func(p string) { text = append(text, p...) })
+	reason, usage, err := s.run(ctx, arrived, ereq, f, func(p string) { text = append(text, p...) })
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -200,7 +209,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, ctx context.Context, ereq E
 
 // streamChat speaks Server-Sent Events: "data: <json>\n\n" per chunk, then "data: [DONE]\n\n".
 // SSE is plain HTTP/1.1 chunked output that browsers and SDKs already understand, simpler than WebSockets.
-func (s *Server) streamChat(w http.ResponseWriter, ctx context.Context, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
+func (s *Server) streamChat(w http.ResponseWriter, ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	rc := http.NewResponseController(w)
@@ -212,7 +221,7 @@ func (s *Server) streamChat(w http.ResponseWriter, ctx context.Context, ereq Eng
 		rc.Flush() // without Flush, net/http buffers and the client sees nothing until the end
 	}
 	send(Choice{Delta: &Delta{Role: "assistant"}})
-	reason, _, err := s.run(ctx, ereq, f, func(p string) { send(Choice{Delta: &Delta{Content: p}}) })
+	reason, _, err := s.run(ctx, arrived, ereq, f, func(p string) { send(Choice{Delta: &Delta{Content: p}}) })
 	if err != nil {
 		// Headers are already sent (status 200), so report the error in-band.
 		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": err.Error()}})
@@ -260,6 +269,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", m.name, m.help, m.name, m.kind, m.name, m.v)
 	}
+	s.ttft.write(w, "ie_time_to_first_token_seconds", "Arrival to first streamed text (includes queue wait).")
+	s.duration.write(w, "ie_request_duration_seconds", "Arrival to end of response, admitted requests.")
+	s.queueWait.write(w, "ie_queue_wait_seconds", "Arrival to engine slot acquired or request rejected.")
 }
 
 func newID() string {
