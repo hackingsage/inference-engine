@@ -1,0 +1,50 @@
+#version 450
+// out = W @ x for Q8_0 weights, repacked on upload (gpu::repack_q8_0) into two arrays:
+//   qs: the int8 weights, row after row, 4 per uint  (rows * cols bytes)
+//   ds: the f16 block scales, 2 per uint             (rows * cols/32 halves)
+// One workgroup computes one output row. x stays f32.
+
+// ANCHOR: q8_decl
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Q { uint qs[]; };
+layout(std430, set = 0, binding = 1) readonly buffer D { uint ds[]; };
+layout(std430, set = 0, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, set = 0, binding = 3) buffer O { float o[]; };
+
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+shared float partial[64];
+// ANCHOR_END: q8_decl
+
+// ANCHOR: q8_main
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= p.rows) { return; }      // same for the whole workgroup, so barrier() below is safe
+    uint n4 = p.cols / 4;               // uints per row = groups of 4 weights
+    uint nb = p.cols / 32;              // Q8_0 blocks per row
+
+    // 1. Each of the 64 invocations walks the row with stride 64. Neighbours read neighbouring
+    //    uints, so one memory transaction serves many invocations ("coalesced" loads).
+    float acc = 0.0;
+    for (uint i = tid; i < n4; i += 64u) {
+        uint w = qs[row * n4 + i];
+        // Sign-extend each byte: move it to the top, then arithmetic-shift it back down.
+        vec4 q = vec4(int(w << 24) >> 24, int(w << 16) >> 24, int(w << 8) >> 24, int(w) >> 24);
+        uint b = row * nb + i / 8u;     // 8 uints (32 weights) per block
+        vec2 dd = unpackHalf2x16(ds[b / 2u]);
+        float d = (b % 2u == 0u) ? dd.x : dd.y;
+        acc += d * dot(q, x[i]);
+    }
+
+    // 2. Tree reduction in shared memory: 64 partial sums -> 32 -> ... -> 1.
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (tid < s) { partial[tid] += partial[tid + s]; }
+        barrier();
+    }
+    if (tid == 0u) { o[row] = partial[0]; }
+}
+// ANCHOR_END: q8_main

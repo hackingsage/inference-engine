@@ -1,0 +1,75 @@
+#version 450
+// out = W @ x for Q4_K weights, read in their GGUF layout (no repacking: a 144-byte super-block is
+// 36 uints, so everything is already 4-byte aligned). One workgroup computes one output row.
+//   uint 0      : d (low half), dmin (high half), both f16
+//   uints 1..3  : 12 bytes of packed 6-bit scales and mins
+//   uints 4..35 : 128 bytes of 4-bit weights (quant.rs: dot_q4_k describes the order)
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, set = 0, binding = 2) buffer O { float o[]; };
+
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+shared float partial[64];
+
+// ANCHOR: q4k_scales
+// Byte k of the 12 scale bytes of the super-block starting at uint `base`.
+uint sbyte(uint base, uint k) {
+    return (w[base + 1u + k / 4u] >> (8u * (k % 4u))) & 0xffu;
+}
+
+// (scale, min) of sub-block j: a line-by-line port of quant::q4_k_scale_min.
+vec2 scale_min(uint base, uint j) {
+    if (j < 4u) {
+        return vec2(sbyte(base, j) & 63u, sbyte(base, j + 4u) & 63u);
+    }
+    uint sc = (sbyte(base, j + 4u) & 0x0fu) | ((sbyte(base, j - 4u) >> 6) << 4);
+    uint m = (sbyte(base, j + 4u) >> 4) | ((sbyte(base, j) >> 6) << 4);
+    return vec2(sc, m);
+}
+// ANCHOR_END: q4k_scales
+
+// ANCHOR: q4k_main
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= p.rows) { return; }
+    uint nsb = p.cols / 256u;           // super-blocks per row
+    uint units = nsb * 32u;             // one unit = one uint of weights = 8 weights
+
+    float acc = 0.0;
+    for (uint u = tid; u < units; u += 64u) {
+        uint sb = u / 32u;              // which super-block
+        uint wi = u % 32u;              // which of its 32 weight uints
+        uint c = wi / 8u;               // 64-weight chunk: low nibbles = sub-block 2c, high = 2c+1
+        uint base = (row * nsb + sb) * 36u;
+
+        vec2 dm = unpackHalf2x16(w[base]);  // (d, dmin)
+        vec2 lo_sm = scale_min(base, 2u * c);
+        vec2 hi_sm = scale_min(base, 2u * c + 1u);
+
+        uint q = w[base + 4u + wi];
+        vec4 lo = vec4(q & 15u, (q >> 8) & 15u, (q >> 16) & 15u, (q >> 24) & 15u);
+        vec4 hi = vec4((q >> 4) & 15u, (q >> 12) & 15u, (q >> 20) & 15u, q >> 28);
+
+        // Weight index of the first low nibble: sb*256 + 64c + 4*(wi%8). x is read as vec4s.
+        uint xi = (sb * 256u + 64u * c + 4u * (wi % 8u)) / 4u;
+        vec4 xlo = x[xi];
+        vec4 xhi = x[xi + 8u];          // the high nibbles are 32 weights later
+        // sum((d*sc*q - dmin*m) * x) = d*sc*dot(q,x) - dmin*m*sum(x)
+        acc += dm.x * (lo_sm.x * dot(lo, xlo) + hi_sm.x * dot(hi, xhi))
+             - dm.y * (lo_sm.y * dot(xlo, vec4(1.0)) + hi_sm.y * dot(xhi, vec4(1.0)));
+    }
+
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (tid < s) { partial[tid] += partial[tid + s]; }
+        barrier();
+    }
+    if (tid == 0u) { o[row] = partial[0]; }
+}
+// ANCHOR_END: q4k_main
