@@ -1,0 +1,6 @@
+{"warehouse": "north", "items": [
+  {"name": "bolt", "count": 120},
+  {"name": "nut", "count": 300},
+  {"name": "washer", "count": 75},
+  {"name": "screw", "count": 210}
+]}

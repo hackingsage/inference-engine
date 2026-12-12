@@ -21,6 +21,7 @@ class ChatClient:
         self.temperature = temperature  # low: agents need consistent formatting more than creativity
         self.max_tokens = max_tokens
         self.timeout = timeout  # CPU inference is slow; a long timeout is deliberate
+        self.last_usage: dict | None = None
 
     def __call__(self, messages: list[Message]) -> str:
         body = json.dumps({
@@ -35,4 +36,5 @@ class ChatClient:
                 data = json.load(resp)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"LLM server returned {e.code}: {e.read().decode(errors='replace')}") from e
+        self.last_usage = data.get("usage")  # {"prompt_tokens", "completion_tokens", "total_tokens"} if the server sends it
         return data["choices"][0]["message"]["content"]

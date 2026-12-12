@@ -1,0 +1,5 @@
+How to run the stack
+
+1. Build the engine with: cargo build --release
+2. Start the engine with: engine serve --model model.gguf
+3. Start the gateway with: go run .

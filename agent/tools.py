@@ -17,14 +17,17 @@ from typing import Any, Callable
 MAX_OUTPUT = 4000  # characters; small models have small context windows
 
 
+# ANCHOR: tool
 @dataclass
 class Tool:
     name: str
     description: str  # the model only "sees" this text, so it is effectively the tool's API docs
     params: dict[str, str]
     fn: Callable[..., str]
+# ANCHOR_END: tool
 
 
+# ANCHOR: calculator
 _OPS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
     ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
@@ -48,8 +51,10 @@ def calculator(expression: str) -> str:
         raise ValueError(f"unsupported expression: {ast.dump(node)[:60]}")
 
     return str(ev(ast.parse(expression, mode="eval").body))
+# ANCHOR_END: calculator
 
 
+# ANCHOR: workspace
 class Workspace:
     """File tools that cannot escape `root` (no ../, no absolute paths, no symlink tricks)."""
 
@@ -69,6 +74,7 @@ class Workspace:
     def read_file(self, path: str) -> str:
         text = self._resolve(path).read_text(encoding="utf-8", errors="replace")
         return text[:MAX_OUTPUT] + ("\n...(truncated)" if len(text) > MAX_OUTPUT else "")
+# ANCHOR_END: workspace
 
 
 def default_tools(workspace: str | Path) -> dict[str, Tool]:
@@ -84,6 +90,7 @@ def default_tools(workspace: str | Path) -> dict[str, Tool]:
     return {t.name: t for t in tools}
 
 
+# ANCHOR: call_tool
 def call_tool(tools: dict[str, Tool], name: str, args: Any) -> str:
     """Run a tool and turn every failure into text the model can read and react to."""
     tool = tools.get(name)
@@ -97,3 +104,4 @@ def call_tool(tools: dict[str, Tool], name: str, args: Any) -> str:
         return f"Error: bad arguments for {name}: {e}"
     except Exception as e:  # noqa: BLE001 - the agent should see the error, not crash
         return f"Error: {type(e).__name__}: {e}"
+# ANCHOR_END: call_tool
