@@ -85,6 +85,10 @@ pub enum DType {
     Q8_0,
     /// 32 weights per block: f16 scale `d` + 16 bytes of 4-bit values. weight = d * (q - 8)
     Q4_0,
+    /// 256-weight super-blocks of 8 sub-blocks, 6-bit scales and mins: ~4.5 bits per weight.
+    Q4_K,
+    /// 256-weight super-blocks of 16 sub-blocks, 6-bit values: ~6.6 bits per weight.
+    Q6_K,
 }
 // ANCHOR_END: dtype
 
@@ -95,6 +99,8 @@ impl DType {
             1 => DType::F16,
             2 => DType::Q4_0,
             8 => DType::Q8_0,
+            12 => DType::Q4_K,
+            14 => DType::Q6_K,
             30 => DType::BF16,
             _ => return Err(format!("unsupported tensor type {} ({})", id, ggml_type_name(id)).into()),
         })
@@ -107,6 +113,8 @@ impl DType {
             DType::F16 | DType::BF16 => (1, 2),
             DType::Q8_0 => (32, 34),
             DType::Q4_0 => (32, 18),
+            DType::Q4_K => (256, 144),
+            DType::Q6_K => (256, 210),
         }
     }
 

@@ -3,15 +3,20 @@
 //!   engine info     --model m.gguf                 print metadata + tensor table (start here!)
 //!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
+//!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070]   serve the TCP protocol for the Go gateway
 //!
 //! Common options: --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
+mod bench;
 mod generate;
 mod gguf;
 mod model;
 mod ops;
+mod quant;
 mod server;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 mod tokenizer;
 
 use std::collections::HashMap;
@@ -68,7 +73,7 @@ fn run() -> Result<()> {
     if args.cmd == "help" || args.cmd == "--help" {
         println!(
             "{}",
-            include_str!("main.rs").lines().take(9).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+            include_str!("main.rs").lines().take(10).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
         );
         return Ok(());
     }
@@ -93,14 +98,15 @@ fn run() -> Result<()> {
     let model = Model::load(&g)?;
     let mut state = State::new(&model.cfg, args.num("ctx", 2048)?);
     eprintln!(
-        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads",
+        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads | {} kernels",
         model.cfg.n_layers,
         model.cfg.dim,
         model.cfg.vocab_size,
         t0.elapsed().as_secs_f64() * 1000.0,
         state.ctx,
         state.kv_cache_bytes() as f64 / (1 << 20) as f64,
-        rayon::current_num_threads()
+        rayon::current_num_threads(),
+        ops::kernels().name
     );
 
     match args.cmd.as_str() {
@@ -125,6 +131,7 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
+        "bench" => bench::run(&model, &tok, &mut state, args.num("max-tokens", 64)?),
         "serve" => server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut state),
         other => Err(format!("unknown command '{other}' (try: engine help)").into()),
     }

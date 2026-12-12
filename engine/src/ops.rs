@@ -8,6 +8,11 @@
 use rayon::prelude::*;
 
 use crate::gguf::DType;
+use std::sync::OnceLock;
+
+use crate::quant::{self, QK_K, QRef, QVec, le16};
+#[cfg(target_arch = "x86_64")]
+use crate::simd;
 
 /// IEEE 754 half -> single precision, by hand so you can see the bit layout:
 /// f16 = 1 sign | 5 exponent (bias 15) | 10 mantissa;  f32 = 1 | 8 (bias 127) | 23.
@@ -42,10 +47,6 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-#[inline]
-fn le16(b: &[u8]) -> u16 {
-    u16::from_le_bytes([b[0], b[1]])
-}
 
 /// Sum with 8 independent accumulators. A single `acc += a*b` chain forces the CPU to wait for each
 /// add (floating-point addition isn't associative, so the compiler can't reorder it). Eight lanes
@@ -116,6 +117,18 @@ pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
             }
             acc
         }
+        DType::Q4_K | DType::Q6_K => {
+            // Float path for K-quants: dequantize one super-block at a time, then dot.
+            let bytes = dtype.bytes_for(QK_K).unwrap();
+            let mut buf = [0f32; QK_K];
+            row.chunks_exact(bytes)
+                .zip(x.chunks_exact(QK_K))
+                .map(|(blk, xs)| {
+                    dequant_row(dtype, blk, &mut buf);
+                    dot(&buf, xs)
+                })
+                .sum()
+        }
     }
 }
 // ANCHOR_END: dot_row
@@ -147,6 +160,8 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        DType::Q4_K => row.chunks_exact(144).zip(out.chunks_exact_mut(QK_K)).for_each(|(b, o)| quant::dequant_q4_k(b, o)),
+        DType::Q6_K => row.chunks_exact(210).zip(out.chunks_exact_mut(QK_K)).for_each(|(b, o)| quant::dequant_q6_k(b, o)),
     }
 }
 
@@ -168,17 +183,101 @@ impl<'a> Weight<'a> {
     }
 }
 
+// ANCHOR: kernels
+/// A quantized dot product: one weight row (storage format) . int8 activations.
+pub type QDot = fn(&[u8], QRef) -> f32;
+
+/// The kernel set, chosen once at startup from what the CPU supports.
+/// Override with IE_KERNELS=float|scalar|avx2|vnni to compare versions (the book does).
+pub struct Kernels {
+    pub name: &'static str,
+    /// [Q8_0, Q4_0, Q4_K, Q6_K]; None = the float path (ops::dot_row), version 1 of the engine.
+    quant: Option<[QDot; 4]>,
+}
+
+impl Kernels {
+    fn for_dtype(&self, dtype: DType) -> Option<QDot> {
+        let q = self.quant?;
+        match dtype {
+            DType::Q8_0 => Some(q[0]),
+            DType::Q4_0 => Some(q[1]),
+            DType::Q4_K => Some(q[2]),
+            DType::Q6_K => Some(q[3]),
+            DType::F32 | DType::F16 | DType::BF16 => None,
+        }
+    }
+}
+
+/// Wrap an `unsafe` SIMD kernel as a safe fn pointer. Sound only because `kernels()` installs it
+/// after checking that the CPU has the required features.
+#[cfg(target_arch = "x86_64")]
+macro_rules! checked {
+    ($f:path) => {{
+        fn wrapper(row: &[u8], x: QRef) -> f32 {
+            unsafe { $f(row, x) }
+        }
+        wrapper as QDot
+    }};
+}
+
+pub fn kernels() -> &'static Kernels {
+    static K: OnceLock<Kernels> = OnceLock::new();
+    K.get_or_init(|| {
+        let scalar: [QDot; 4] = [quant::dot_q8_0, quant::dot_q4_0, quant::dot_q4_k, quant::dot_q6_k];
+        let forced = std::env::var("IE_KERNELS").unwrap_or_default();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+            let vnni = avx2 && is_x86_feature_detected!("avxvnni");
+            match forced.as_str() {
+                "float" => return Kernels { name: "float", quant: None },
+                "scalar" => return Kernels { name: "scalar", quant: Some(scalar) },
+                "avx2" if avx2 => {
+                    return Kernels {
+                        name: "avx2",
+                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), quant::dot_q6_k]),
+                    };
+                }
+                "" | "vnni" if vnni => {
+                    return Kernels {
+                        name: "avx-vnni",
+                        quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), quant::dot_q6_k]),
+                    };
+                }
+                "" if avx2 => {
+                    return Kernels {
+                        name: "avx2",
+                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), quant::dot_q6_k]),
+                    };
+                }
+                "" => {}
+                other => eprintln!("IE_KERNELS={other} unavailable on this CPU; using scalar"),
+            }
+        }
+        if forced == "float" {
+            return Kernels { name: "float", quant: None };
+        }
+        Kernels { name: "scalar", quant: Some(scalar) }
+    })
+}
+// ANCHOR_END: kernels
+
+// ANCHOR: matmul
 /// out = W @ x. One output per weight row; rows are split across CPU threads by rayon.
+/// `xq` must hold `x` quantized (QVec::quantize); quantized weights use it, float weights use `x`.
 /// For a single token this is a matrix-*vector* product: every weight byte is read once and used
 /// for 2 FLOPs, so speed is bounded by memory bandwidth, not compute. (Batching fixes that.)
-// ANCHOR: matmul
-pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32]) {
+pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec) {
     assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
     assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
-    out.par_iter_mut()
-        .with_min_len(16) // don't spawn a task per row: scheduling would cost more than the dot product
-        .enumerate()
-        .for_each(|(i, o)| *o = dot_row(w.dtype, w.row(i), x));
+    let rows = out.par_iter_mut().with_min_len(16).enumerate(); // don't spawn a task per row
+    match kernels().for_dtype(w.dtype) {
+        Some(dot_q) => {
+            let xr = xq.slice(0, w.cols);
+            rows.for_each(|(i, o)| *o = dot_q(w.row(i), xr));
+        }
+        None => rows.for_each(|(i, o)| *o = dot_row(w.dtype, w.row(i), x)),
+    }
 }
 // ANCHOR_END: matmul
 

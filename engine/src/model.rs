@@ -10,6 +10,7 @@
 
 use crate::gguf::{DType, Gguf, Result, Value};
 use crate::ops::{self, Weight, dequant_row, matmul, rmsnorm, silu, softmax};
+use crate::quant::QVec;
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -142,6 +143,17 @@ impl<'a> Model<'a> {
         Ok(Model { out_norm: vector(g, "output_norm.weight", dim)?, cfg, tok_embd, layers, output, rope_inv_freq })
     }
 
+    /// Bytes of weights streamed from memory for one decode step (every matrix once, plus one
+    /// embedding row). Divide memory bandwidth by this to get the decode-speed ceiling.
+    pub fn bytes_per_token(&self) -> usize {
+        let layer: usize = self
+            .layers
+            .iter()
+            .map(|l| [l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down].iter().map(|w| w.data.len()).sum::<usize>())
+            .sum();
+        layer + self.output.data.len() + self.tok_embd.row_bytes
+    }
+
     /// Run one token at position `pos` through the network; returns logits (one score per vocab entry).
     /// Assumes positions 0..pos are already in the KV cache.
     // ANCHOR: forward
@@ -157,11 +169,12 @@ impl<'a> Model<'a> {
         for (l, layer) in self.layers.iter().enumerate() {
             // ---- attention ----
             rmsnorm(&mut s.xb, &s.x, &layer.attn_norm, c.norm_eps);
-            matmul(&mut s.q, &layer.wq, &s.xb);
+            s.xq.quantize(&s.xb); // int8 copy of the input, shared by the next three matmuls (Part II)
+            matmul(&mut s.q, &layer.wq, &s.xb, &s.xq);
             let cache_off = l * s.ctx * kv_dim + pos * kv_dim;
             // Write K and V for this position straight into the cache.
-            matmul(&mut s.key_cache[cache_off..cache_off + kv_dim], &layer.wk, &s.xb);
-            matmul(&mut s.value_cache[cache_off..cache_off + kv_dim], &layer.wv, &s.xb);
+            matmul(&mut s.key_cache[cache_off..cache_off + kv_dim], &layer.wk, &s.xb, &s.xq);
+            matmul(&mut s.value_cache[cache_off..cache_off + kv_dim], &layer.wv, &s.xb, &s.xq);
             self.rope(&mut s.q, pos);
             self.rope(&mut s.key_cache[cache_off..cache_off + kv_dim], pos);
 
@@ -184,20 +197,24 @@ impl<'a> Model<'a> {
                     out.iter_mut().zip(v).for_each(|(o, vv)| *o += a * vv);
                 }
             });
-            matmul(&mut s.xb, &layer.wo, &s.xb2);
+            s.xq.quantize(&s.xb2);
+            matmul(&mut s.xb, &layer.wo, &s.xb2, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d); // residual connection
 
             // ---- feed-forward (SwiGLU) ----
             rmsnorm(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
-            matmul(&mut s.hb, &layer.w_gate, &s.xb);
-            matmul(&mut s.hb2, &layer.w_up, &s.xb);
+            s.xq.quantize(&s.xb);
+            matmul(&mut s.hb, &layer.w_gate, &s.xb, &s.xq);
+            matmul(&mut s.hb2, &layer.w_up, &s.xb, &s.xq);
             s.hb.iter_mut().zip(&s.hb2).for_each(|(g, u)| *g = silu(*g) * u);
-            matmul(&mut s.xb, &layer.w_down, &s.hb);
+            s.xq.quantize(&s.hb);
+            matmul(&mut s.xb, &layer.w_down, &s.hb, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d);
         }
 
         rmsnorm(&mut s.xb, &s.x, &self.out_norm, c.norm_eps);
-        matmul(&mut s.logits, &self.output, &s.xb);
+        s.xq.quantize(&s.xb);
+        matmul(&mut s.logits, &self.output, &s.xb, &s.xq);
         &mut s.logits
     }
     // ANCHOR_END: forward
@@ -236,6 +253,8 @@ pub struct State {
     value_cache: Vec<f32>,
     /// Which tokens are currently in the cache, so a new prompt can reuse a shared prefix.
     pub tokens: Vec<u32>,
+    /// Scratch: the current matmul input quantized to int8 (see quant.rs).
+    xq: QVec,
 }
 // ANCHOR_END: state
 
@@ -256,6 +275,7 @@ impl State {
             key_cache: vec![0.0; kv],
             value_cache: vec![0.0; kv],
             tokens: Vec::new(),
+            xq: QVec::default(),
         }
     }
 
