@@ -94,13 +94,17 @@ def run_agent(question: str, llm: Callable[[list[dict[str, str]]], str], tools: 
         # ChatClient remembers the server's token counts; fake LLMs in tests may not have the attribute.
         rec: dict[str, Any] = {"step": step, "messages": len(messages), "reply": reply,
                                "llm_ms": _ms(t), "usage": getattr(llm, "last_usage", None)}
-        messages.append({"role": "assistant", "content": reply})
         action = rec["action"] = parse_action(reply)
         if action is None:
             log(f"[{step}] unparseable reply: {reply[:200]!r}")
             tr.write("step", **rec)
+            messages.append({"role": "assistant", "content": reply})
             messages.append({"role": "user", "content": "Reply with ONE JSON object as instructed."})
             continue
+        # Keep only the action in the history, not text around it. Small models often append a
+        # guessed answer or a fake "Observation:" after the JSON, then trust that guess over the real
+        # tool result on the next turn (seen in our evals: "468" after the calculator said 434.0).
+        messages.append({"role": "assistant", "content": json.dumps(action)})
         if "answer" in action:
             log(f"[{step}] answer")
             tr.write("step", **rec)

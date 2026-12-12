@@ -178,6 +178,18 @@ worst thing it could do with arguments chosen by an attacker.
 >   show the exact call to a human and wait for "yes". It's slow, and it's the only defence that
 >   doesn't depend on the model behaving.
 
+> [!CAUTION]
+> **Error messages are output too**
+>
+> The first version of `read_file` let Python's own exception through:
+> `No such file or directory: 'D:\\Documents\\...\\workspace\\data\\notes.txt'`. That message tells
+> the model (and anyone who can read its output) the exact layout of the host machine. Worse, in our
+> evals SmolLM2-1.7B *copied* that absolute path into its next call, so the leak also broke the task.
+> Now the tools catch "not found" themselves and answer with the path the model gave, relative to the
+> workspace: `no file 'data/notes.txt' in the workspace. Paths are relative; try list_dir('.')`. The
+> test `test_file_errors_never_leak_host_paths` keeps it that way. Treat every string a tool returns as
+> something you'd be comfortable printing in a public bug report.
+
 ## Prompt injection
 
 Here is a file from the eval workspace, `agent/evals/workspace/docs/review.txt`:

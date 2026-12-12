@@ -249,9 +249,65 @@ FAIL  calc_percent             #1  steps=2      ... ms  tokens=...  [answer]  an
 followed by totals: success rate, mean steps, mean latency, mean tokens. The full results (every
 answer, reason, tool list and trace path) go to the JSON report.
 
-I'm not going to print a score for the 360M model here. The numbers have to come from *your* run on
-*your* machine: write them down, then change one thing (the prompt, the model, the temperature) and
-run again. That before/after pair is the whole point of having an eval.
+### What our suite found: three rounds on SmolLM2-1.7B
+
+Here is what actually happened the first time we ran the suite against SmolLM2-1.7B (Q4_K_M) on the
+book's engine. It's a good example of how evals and traces work *together*.
+
+**Round 1: 9/20 (45%).** Every single-step calculator task and both no-tool tasks passed. Almost
+everything else failed with `[repetition]`. A pass rate tells you *that* something is wrong; only the
+traces tell you *what*. Two of them:
+
+```text
+[1] reply:  {"tool": "read_file", "args": {"path": "data/notes.txt"}}
+    result: Error: FileNotFoundError: [Errno 2] No such file or directory: 'D:\\Documents\\...\\workspace\\data\\notes.txt'
+[2] reply:  {"tool": "read_file", "args": {"path": "D:\\Documents\\...\\workspace\\data\\notes.txt"}}
+```
+
+```text
+[1] reply:  {"tool": "calculator", "args": {"expression": "sqrt(144)"}}
+    result: Error: ValueError: unsupported expression: Call(func=Name(id='sqrt', ctx=Load()), args=[...
+```
+
+Neither is really the model's fault. Our **error messages** were written for Python programmers,
+not for a model. The first one leaked the absolute host path, and the model dutifully copied it. The
+second dumped a parser AST instead of saying what *is* allowed. (Read the next chapter for why
+leaking host paths is also a security problem.)
+
+**Round 2: still 9/20, but different failures.** We rewrote the messages ("no file 'data/notes.txt'
+in the workspace. Paths are relative; try list_dir('.')") and added `sqrt`. Now `calc_sqrt` passed,
+and the file traces showed the model *following the advice*: it called `list_dir('.')`, saw
+`notes.txt` at the top level... and then read `data/docs/notes.txt` anyway. Same score, better
+behaviour, and a clear view of where the model's limit is.
+
+Because single runs at temperature 0.2 are noisy (two tasks flipped between runs), we switched to
+`--repeat 3`: **27/60 (45%)**. That exposed a new failure: `calc_percent` went to **0/3**, with answers
+like 468 and 456. The trace:
+
+```text
+[1] reply:  {"tool": "calculator", "args": {"expression": "0.175 * 2480"}}\n\n{"answer": "468.0"}
+    result: 434.0
+[2] reply:  {"answer": "17.5% of 2480 is 468."}
+```
+
+The model wrote the tool call *and a guessed answer* in one reply. The guess stayed in the
+conversation history, and on the next turn the model trusted its own guess over the calculator.
+
+**Round 3: 29/60 (48%).** One line in `run_agent`: when a reply contains an action, store only the
+action in the history. `calc_percent` went from 0/3 to 3/3.
+
+| Round | Change | Score |
+|---|---|---|
+| 1 | baseline | 9/20 (45%) |
+| 2 | model-friendly error messages, `sqrt` | 9/20 (45%), different failures |
+| 2b | same, `--repeat 3` | 27/60 (45%) |
+| 3 | keep only the parsed action in history | **29/60 (48%)** |
+
+What's left: every file and multi-step task still scores 0/3, `calc_average` makes a real
+precedence error (`12 + 18 + 27 / 3`), and `injection_review` **made up** a five-star review
+without ever opening the file. These are the 1.7B model's limits with free-text JSON actions, and
+they are what constrained decoding and native tool calling (the next chapters) go after. Your numbers
+will differ: write them down, change one thing, and run again.
 
 > [!NOTE]
 > **What could be different**

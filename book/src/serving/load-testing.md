@@ -305,8 +305,55 @@ They sent another request **immediately**, got another 429 a millisecond later, 
 through all 48 tickets while the engine served three. A closed-loop client that ignores
 `Retry-After` turns backpressure into a busy loop. Real clients must back off (exercise 2).
 
-**[PLACEHOLDER: real-engine measurements.]** Numbers from `loadgen` against the real Rust engine
-(SmolLM2-360M, Q8_0) will be added here. Until then, run the "Try it" below and read your own.
+### The real engine
+
+Now the real thing: the Rust engine serving SmolLM2-1.7B (Q4_K_M, 16 threads), the gateway with
+`-max-queue 8`, and `loadgen` with 4 closed-loop workers and 32-token answers:
+
+```text
+mode            closed loop
+wall time       11.08 s
+requests        12 sent, 12 ok, 0 rejected (429), 0 errors, 0 timeouts
+throughput      1.08 req/s, 27.6 output tokens/s
+
+latency (ms)        n      mean       p50       p90       p95       p99       max
+TTFT               12    2381.5    2682.8    3011.6    3017.4    3017.4    3017.4
+inter-token       294      32.3      30.8      38.9      39.5      42.5      43.8
+end-to-end         12    3173.1    3354.1    3849.6    3942.7    3942.7    3942.7
+```
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> The inter-token latency says the engine produces a token every ~31 ms: about 32 tokens per second
+> for *one* stream. With 4 clients, total throughput is 27.6 tokens per second, *less* than one
+> stream on its own. And the median client waits 2.7 seconds for its first token. What is the
+> engine doing with the other three clients while it serves one?
+
+Nothing. Our engine has one KV cache and serves **one request at a time**; the gateway's gate
+(`NewGate(1, ...)`) queues the rest. So every client waits for up to three others to finish:
+that's the 2-3 second TTFT. Throughput is a bit *below* single-stream speed because each request
+also pays its own prefill, during which no tokens come out. Little's Law agrees: L = 4 requests in
+the system, λ = 1.08 req/s, so W = 4 / 1.08 ≈ 3.7 s per request including client time, against 3.2 s
+measured end-to-end.
+
+The TTFT histogram shows the queue directly: one request near 300 ms (it found the engine idle) and
+the rest piled up at 2-3 s.
+
+Push harder, with 16 workers against a queue limit of 8:
+
+```text
+requests        24 sent, 9 ok, 15 rejected (429), 0 errors, 0 timeouts
+throughput      1.66 req/s, 24.3 output tokens/s
+TTFT                9    2567.7    2600.9    4953.1    4953.1    4953.1    4953.1
+```
+
+Backpressure working as designed: the engine's throughput stays the same, the queue stays bounded, and
+the excess load is refused quickly instead of waiting forever.
+
+The lesson these two runs teach is the motivation for the next chapters: **more concurrency doesn't
+make one-at-a-time serving faster, only slower to start.** The fix is to serve many requests in
+*the same* forward pass: continuous batching, next in Part III.
 
 ## Metrics on the server side
 

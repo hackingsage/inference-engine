@@ -45,9 +45,9 @@
 
 # Part V: The GPU (Vulkan)
 
-- [How a GPU Thinks]()
-- [Vulkan From Zero: Your First Compute Shader]()
-- [Matrix-Vector on the GPU]()
+- [How a GPU Thinks](gpu/how-a-gpu-thinks.md)
+- [Vulkan From Zero: Your First Compute Shader](gpu/vulkan-first-shader.md)
+- [Matrix-Vector on the GPU](gpu/matvec.md)
 - [Designing the Backend Seam]()
 - [The Whole Forward Pass on the GPU]()
 
