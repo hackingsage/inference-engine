@@ -11,9 +11,13 @@ An LLM serving stack built from scratch, in three languages, each doing what it'
  └───────────────────────┘                 └──────────────────────┘                   └───────────────────────────┘
 ```
 
-Everything here is a **reference implementation**: complete, working, heavily commented. The plan is
-that you study each piece and then **rebuild it yourself**, milestone by milestone. Start with
-[docs/JOURNEY.md](docs/JOURNEY.md).
+The project comes with a book, **Inference From Scratch**, that teaches every line of it as if a
+teacher were sitting next to you. It assumes only basic Rust, Go and Python syntax. Read it locally:
+
+```powershell
+cargo install mdbook mdbook-mermaid
+mdbook serve book --open
+```
 
 ## What works today (measured on this machine)
 
@@ -21,11 +25,11 @@ that you study each piece and then **rebuild it yourself**, milestone by milesto
 |---|---|
 | Machine | Intel Core Ultra 9 185H (6P + 8E + 2LP cores, 22 threads), 32 GB RAM, Intel Arc iGPU, Windows 11 |
 | Model | SmolLM2-360M-Instruct, Q8_0 GGUF (386 MB) |
-| Decode speed | ~16 tok/s at 22 threads (10 tok/s at 4). Scales with threads → **compute-bound**, see milestone M3 |
-| Prefill | ~65 ms/token (token-at-a-time; batched prefill is milestone M4) |
+| Decode speed | ~16 tok/s at 22 threads (10 tok/s at 4). Scales with threads → **compute-bound** (book, Part II) |
+| Prefill | ~65 ms/token (token-at-a-time; batched prefill: book, Part II) |
 | Tokenizer | Matches Hugging Face `tokenizers` token-for-token on 11/11 tricky inputs |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming), `/v1/models`, `/healthz`, `/metrics` |
-| Agent | Tool loop works; prefix caching reuses ~90% of the KV cache per step. **The 360M model is too weak to be a reliable agent**: it calls the tool correctly, then garbles the final answer. Bigger model = milestone M5. |
+| Agent | Tool loop works; prefix caching reuses ~90% of the KV cache per step. **The 360M model is too weak to be a reliable agent**: it calls the tool correctly, then garbles the final answer. A bigger model comes in Part II. |
 
 ## Quick start
 
@@ -72,8 +76,4 @@ python engine/tests/check_tokenizer.py models/smollm2-360m-instruct-q8_0.gguf mo
 | `engine/src/server.rs` | TCP JSON-lines protocol | whole file (short) |
 | `server/` | Go gateway: `openai.go`, `template.go`, `gate.go`, `engine.go` | `handleChat` |
 | `agent/` | Python agent: `loop.py`, `tools.py`, `llm.py` | `run_agent` |
-| `docs/JOURNEY.md` | **the learning path**: milestones, exercises, reading | start here |
-| `docs/ARCHITECTURE.md` | how a request flows through all three processes | |
-| `docs/DECISIONS.md` | every major choice: why, alternatives, trade-offs | |
-| `docs/concepts/` | deep dives: transformers, tokenization, quantization, serving, agents, Vulkan | |
-| `PROGRESS.md` | your progress log | update every session |
+| `book/` | **the book** (mdBook): chapters pull code straight from the sources | `book/src/SUMMARY.md` |

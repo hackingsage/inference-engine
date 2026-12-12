@@ -5,3 +5,4 @@ server/gateway.exe
 server/gateway
 __pycache__/
 *.pyc
+book/book/

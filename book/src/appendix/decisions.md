@@ -1,7 +1,9 @@
-# Decisions (lightweight ADRs)
+# Decision Log
 
-Each entry: **context → decision → why → alternatives → consequences**. When you rebuild a part,
-re-decide it: you're allowed to disagree. If you do, write your own entry below.
+Every significant design choice in this project, in the format engineers call an **ADR**
+(Architecture Decision Record): **context → decision → why → alternatives → consequences**.
+The chapters explain these decisions as they come up; this page collects them in one place.
+When you disagree with one (and you should, sometimes), write your own entry.
 
 ---
 
@@ -35,8 +37,7 @@ irrelevant next to 60 ms per token).
 
 **Context.** No NVIDIA GPU. An Intel Arc iGPU (Xe-LPG, Meteor Lake) with Vulkan 1.4, sharing system RAM.
 
-**Decision.** A correct, measurable CPU engine first. Vulkan comes later, at the `matmul` seam (see
-`docs/concepts/vulkan-roadmap.md`).
+**Decision.** A correct, measurable CPU engine first. Vulkan comes later, at the `matmul` seam (see Part V).
 
 **Why.** GPU code is hard to debug. A CPU reference gives you a ground truth to diff GPU output
 against, kernel by kernel. Also, on an iGPU *sharing the same RAM*, the speedup for single-stream

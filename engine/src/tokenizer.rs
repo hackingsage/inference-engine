@@ -33,6 +33,7 @@ pub struct Tokenizer {
 
 /// GPT-2's byte -> unicode table. Printable Latin-1 bytes map to themselves; the other 68
 /// (control chars, space, ...) are shifted to U+0100 and up. So ' ' becomes 'Ġ' and '\n' becomes 'Ċ'.
+// ANCHOR: byte_encoder
 fn byte_encoder() -> [char; 256] {
     let mut map = ['\0'; 256];
     let mut n = 0u32;
@@ -47,6 +48,7 @@ fn byte_encoder() -> [char; 256] {
     }
     map
 }
+// ANCHOR_END: byte_encoder
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
@@ -120,6 +122,7 @@ impl Tokenizer {
         self.vocab.get(id as usize).map(String::as_str).unwrap_or("")
     }
 
+    // ANCHOR: encode
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
         if self.add_bos {
@@ -151,6 +154,7 @@ impl Tokenizer {
         }
         out
     }
+    // ANCHOR_END: encode
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
         for word in pretokenize(text, self.split_digits) {
@@ -161,6 +165,7 @@ impl Tokenizer {
 
     /// Greedy BPE over token ids. O(n^2) per word, fine because words are short.
     /// (Faster: a priority queue over pairs + linked list of symbols, as in tiktoken/HF tokenizers.)
+    // ANCHOR: bpe
     fn bpe(&self, word: &str, out: &mut Vec<u32>) {
         let mut syms: Vec<u32> =
             word.chars().filter_map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied()).collect();
@@ -176,9 +181,11 @@ impl Tokenizer {
         }
         out.extend(syms);
     }
+    // ANCHOR_END: bpe
 
     /// Raw bytes of one token. Bytes, not a String: a multi-byte character (emoji, Hindi) is often
     /// split across tokens, so a single token's bytes may not be valid UTF-8 on their own.
+    // ANCHOR: decode_bytes
     pub fn decode_bytes(&self, id: u32) -> Vec<u8> {
         let text = self.token_text(id);
         if self.is_control.get(id as usize) == Some(&true) {
@@ -193,6 +200,7 @@ impl Tokenizer {
         }
         out
     }
+    // ANCHOR_END: decode_bytes
 }
 
 /// Turns a stream of token bytes into valid UTF-8 text chunks, holding back incomplete characters.
@@ -201,6 +209,7 @@ pub struct Utf8Stream {
     pending: Vec<u8>,
 }
 
+// ANCHOR: utf8_stream
 impl Utf8Stream {
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
@@ -231,11 +240,13 @@ impl Utf8Stream {
         }
     }
 }
+// ANCHOR_END: utf8_stream
 
 /// GPT-2's pre-tokenizer, written as a scanner instead of a regex. The original regex is
 ///   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 /// Rust's `regex` crate has no lookahead (`(?!\S)`), which is one reason to hand-write it.
 /// `split_digits` (SmolLM2) first isolates every digit, as HF's `Digits(individual_digits=true)` does.
+// ANCHOR: pretokenize
 pub fn pretokenize(text: &str, split_digits: bool) -> Vec<&str> {
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let n = cs.len();
@@ -293,6 +304,7 @@ pub fn pretokenize(text: &str, split_digits: bool) -> Vec<&str> {
     }
     out
 }
+// ANCHOR_END: pretokenize
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,5 @@
 //! The math kernels. Almost all inference time is spent in `matmul`, so this file is where
-//! performance work happens (and where a Vulkan backend will plug in later: see docs/concepts/vulkan-roadmap.md).
+//! performance work happens (and where a Vulkan backend will plug in later: see the book, Part V).
 //!
 //! A "weight row" is stored in its on-disk format (F16, Q8_0, ...) and dequantized on the fly
 //! inside the dot product. We never expand the whole model to f32: that would need 4x the memory
@@ -12,6 +12,7 @@ use crate::gguf::DType;
 /// IEEE 754 half -> single precision, by hand so you can see the bit layout:
 /// f16 = 1 sign | 5 exponent (bias 15) | 10 mantissa;  f32 = 1 | 8 (bias 127) | 23.
 #[inline]
+// ANCHOR: f16
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -33,6 +34,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
     };
     f32::from_bits(bits)
 }
+// ANCHOR_END: f16
 
 /// bfloat16 is just the top 16 bits of an f32, so conversion is a shift.
 #[inline]
@@ -49,6 +51,7 @@ fn le16(b: &[u8]) -> u16 {
 /// add (floating-point addition isn't associative, so the compiler can't reorder it). Eight lanes
 /// let LLVM emit one 256-bit AVX2 FMA per step.
 #[inline]
+// ANCHOR: dot
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let chunks = a.len() / 8 * 8;
@@ -60,8 +63,10 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let tail: f32 = a[chunks..].iter().zip(&b[chunks..]).map(|(x, y)| x * y).sum();
     acc.iter().sum::<f32>() + tail
 }
+// ANCHOR_END: dot
 
 /// Dot product of one stored weight row with an f32 activation vector.
+// ANCHOR: dot_row
 pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
     match dtype {
         DType::F32 => {
@@ -113,6 +118,7 @@ pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
         }
     }
 }
+// ANCHOR_END: dot_row
 
 /// Expand one stored row to f32 (used for embedding lookup and small norm vectors).
 pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
@@ -146,6 +152,7 @@ pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
 
 /// A 2-D weight matrix in storage format: `rows` rows of `cols` elements, borrowed from the mmap.
 #[derive(Clone, Copy)]
+// ANCHOR: weight
 pub struct Weight<'a> {
     pub dtype: DType,
     pub rows: usize,
@@ -153,6 +160,7 @@ pub struct Weight<'a> {
     pub row_bytes: usize,
     pub data: &'a [u8],
 }
+// ANCHOR_END: weight
 
 impl<'a> Weight<'a> {
     pub fn row(&self, i: usize) -> &'a [u8] {
@@ -163,6 +171,7 @@ impl<'a> Weight<'a> {
 /// out = W @ x. One output per weight row; rows are split across CPU threads by rayon.
 /// For a single token this is a matrix-*vector* product: every weight byte is read once and used
 /// for 2 FLOPs, so speed is bounded by memory bandwidth, not compute. (Batching fixes that.)
+// ANCHOR: matmul
 pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32]) {
     assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
     assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
@@ -171,8 +180,10 @@ pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32]) {
         .enumerate()
         .for_each(|(i, o)| *o = dot_row(w.dtype, w.row(i), x));
 }
+// ANCHOR_END: matmul
 
 /// RMSNorm (Zhang & Sennrich, 2019): x * w / sqrt(mean(x^2) + eps). LayerNorm without the mean.
+// ANCHOR: rmsnorm
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     let ss = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let inv = 1.0 / (ss + eps).sqrt();
@@ -180,8 +191,10 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
         *o = xv * inv * wv;
     }
 }
+// ANCHOR_END: rmsnorm
 
 /// Numerically stable softmax: subtracting the max keeps exp() from overflowing.
+// ANCHOR: softmax
 pub fn softmax(x: &mut [f32]) {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0;
@@ -193,6 +206,7 @@ pub fn softmax(x: &mut [f32]) {
         *v /= sum;
     }
 }
+// ANCHOR_END: softmax
 
 #[inline]
 pub fn silu(x: f32) -> f32 {

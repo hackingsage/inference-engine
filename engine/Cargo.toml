@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A small, readable CPU LLM inference engine (GGUF, Llama-family). Learning project."
 
-# Every dependency is a decision. See docs/DECISIONS.md (7).
+# Every dependency is a decision. See the book, appendix "Decision Log" (7).
 [dependencies]
 memmap2 = "0.9"     # map the model file into memory instead of reading 1+ GB into a Vec
 rayon = "1"         # data-parallel loops (matmul rows, attention heads) without hand-rolled thread pools

@@ -4,7 +4,7 @@
 //
 // Why a separate gateway? The engine should do one thing (math, fast). Everything network-facing
 // (HTTP, validation, queueing, metrics, streaming, graceful shutdown) lives here, in a language
-// built for it. See docs/DECISIONS.md (1).
+// built for it. See the book, appendix "Decision Log" (1).
 package main
 
 import (

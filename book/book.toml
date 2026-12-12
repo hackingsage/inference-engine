@@ -1,0 +1,25 @@
+[book]
+title = "Inference From Scratch"
+description = "Build an LLM inference engine (Rust), an OpenAI-compatible server (Go) and an agent (Python), from the first byte to the GPU."
+authors = ["hackingsage"]
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "ayu"
+smart-punctuation = true
+git-repository-url = "https://github.com/hackingsage/inference-engine"  # shortcut: placeholder until the repo exists
+edit-url-template = "https://github.com/hackingsage/inference-engine/edit/main/book/{path}"
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+
+[output.html.fold]
+enable = true   # sidebar parts can collapse
+level = 1
+
+[output.html.playground]
+runnable = false  # our Rust snippets are excerpts, not standalone programs
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+

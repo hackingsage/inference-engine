@@ -76,6 +76,7 @@ impl Value {
 /// supporting more (Q4_K, Q6_K...) is a journey exercise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
+// ANCHOR: dtype
 pub enum DType {
     F32,
     F16,
@@ -85,6 +86,7 @@ pub enum DType {
     /// 32 weights per block: f16 scale `d` + 16 bytes of 4-bit values. weight = d * (q - 8)
     Q4_0,
 }
+// ANCHOR_END: dtype
 
 impl DType {
     pub fn from_ggml(id: u32) -> Result<DType> {
@@ -176,6 +178,7 @@ pub struct Gguf {
 }
 
 impl Gguf {
+    // ANCHOR: open
     pub fn open(path: &Path) -> Result<Gguf> {
         let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         // SAFETY: the mapping is read-only. If another process truncates the file while we run, reads
@@ -227,6 +230,7 @@ impl Gguf {
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
         Ok(Gguf { version, meta, tensors, by_name, mmap })
     }
+    // ANCHOR_END: open
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.by_name.get(name).map(|&i| &self.tensors[i])
@@ -250,11 +254,14 @@ impl Gguf {
 }
 
 /// A read position in a byte slice. Every read checks bounds, so a corrupt file is an error, not UB.
+// ANCHOR: cursor
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
 }
+// ANCHOR_END: cursor
 
+// ANCHOR: cursor_impl
 impl<'a> Cursor<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.buf.len()).ok_or("unexpected end of file")?;
@@ -312,3 +319,4 @@ impl<'a> Cursor<'a> {
         })
     }
 }
+// ANCHOR_END: cursor_impl

@@ -1,5 +1,5 @@
 //! The engine's wire protocol: newline-delimited JSON over TCP. Deliberately tiny so the Go
-//! gateway owns everything HTTP (auth, queueing, OpenAI compatibility, SSE). See docs/DECISIONS.md (4).
+//! gateway owns everything HTTP (auth, queueing, OpenAI compatibility, SSE). See the book, appendix "Decision Log" (4).
 //!
 //!   -> {"prompt": "...", "max_tokens": 128, "temperature": 0.7, "top_p": 0.9, "seed": 1}\n
 //!   <- {"token": "Hel"}\n

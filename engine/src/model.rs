@@ -80,6 +80,7 @@ impl<'a> Model<'a> {
         let u = |k: &str| g.get_u64(&format!("llama.{k}")).map(|v| v as usize);
         let f = |k: &str, default: f32| g.get(&format!("llama.{k}")).and_then(Value::as_f32).unwrap_or(default);
 
+        // ANCHOR: load_shapes
         let dim = u("embedding_length")?;
         let n_heads = u("attention.head_count")?;
         let n_kv_heads = u("attention.head_count_kv").unwrap_or(n_heads);
@@ -90,6 +91,7 @@ impl<'a> Model<'a> {
         if n_heads % n_kv_heads != 0 || head_dim % 2 != 0 {
             return Err("bad head configuration".into());
         }
+        // ANCHOR_END: load_shapes
         let cfg = Config {
             dim,
             hidden_dim: u("feed_forward_length")?,
@@ -120,12 +122,14 @@ impl<'a> Model<'a> {
             });
         }
 
+        // ANCHOR: tied
         let tok_embd = weight(g, "token_embd.weight", vocab_size, dim)?;
         // Small models often "tie" input and output embeddings: no output.weight, reuse token_embd.
         let output = match g.tensor("output.weight") {
             Some(_) => weight(g, "output.weight", vocab_size, dim)?,
             None => tok_embd,
         };
+        // ANCHOR_END: tied
 
         // Llama 3.x stores per-frequency scaling factors ("rope_freqs") for long-context RoPE.
         let factors = match g.tensor("rope_freqs.weight") {
@@ -140,6 +144,7 @@ impl<'a> Model<'a> {
 
     /// Run one token at position `pos` through the network; returns logits (one score per vocab entry).
     /// Assumes positions 0..pos are already in the KV cache.
+    // ANCHOR: forward
     pub fn forward<'s>(&self, s: &'s mut State, token: u32, pos: usize) -> &'s mut [f32] {
         let c = &self.cfg;
         let (hd, kv_dim) = (c.head_dim, c.n_kv_heads * c.head_dim);
@@ -195,10 +200,12 @@ impl<'a> Model<'a> {
         matmul(&mut s.logits, &self.output, &s.xb);
         &mut s.logits
     }
+    // ANCHOR_END: forward
 
     /// Rotary position embedding: rotate each (even, odd) pair of a head's dimensions by an angle
     /// proportional to the position. The dot product q.k then depends only on the *relative* distance.
     /// GGUF's Llama converter permutes Q/K weights so adjacent pairs are rotated (llama.cpp "NORM" mode).
+    // ANCHOR: rope
     fn rope(&self, v: &mut [f32], pos: usize) {
         for head in v.chunks_exact_mut(self.cfg.head_dim) {
             for (pair, &inv) in head.chunks_exact_mut(2).zip(&self.rope_inv_freq) {
@@ -209,9 +216,11 @@ impl<'a> Model<'a> {
             }
         }
     }
+    // ANCHOR_END: rope
 }
 
 /// Activations and KV cache for one sequence. Allocated once and reused for every token.
+// ANCHOR: state
 pub struct State {
     pub ctx: usize,
     x: Vec<f32>,
@@ -228,6 +237,7 @@ pub struct State {
     /// Which tokens are currently in the cache, so a new prompt can reuse a shared prefix.
     pub tokens: Vec<u32>,
 }
+// ANCHOR_END: state
 
 impl State {
     pub fn new(c: &Config, ctx: usize) -> State {

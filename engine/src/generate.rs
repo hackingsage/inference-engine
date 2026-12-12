@@ -24,6 +24,7 @@ pub struct Sampler {
     state: u64,
 }
 
+// ANCHOR: sampler
 impl Sampler {
     pub fn new(p: &GenParams) -> Sampler {
         Sampler { temperature: p.temperature, top_p: p.top_p, state: p.seed.max(1) }
@@ -62,6 +63,7 @@ impl Sampler {
         sample_cdf(idx[..cut].iter().copied(), r * cum)
     }
 }
+// ANCHOR_END: sampler
 
 fn argmax(v: &[f32]) -> u32 {
     v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
@@ -100,6 +102,7 @@ impl Stats {
 
 /// Generate a completion. `on_text` gets each new piece of text; return false to stop early
 /// (e.g. the client disconnected).
+// ANCHOR: generate
 pub fn generate(
     model: &Model,
     tok: &Tokenizer,
@@ -166,6 +169,7 @@ pub fn generate(
     stats.decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
     Ok(stats)
 }
+// ANCHOR_END: generate
 
 #[cfg(test)]
 mod tests {

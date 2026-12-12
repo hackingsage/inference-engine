@@ -1,0 +1,64 @@
+# Summary
+
+[Welcome](README.md)
+
+# Getting Started
+
+- [How to Read This Book](start/how-to-read.md)
+- [Setting Up Your Machine](start/setup.md)
+- [The Big Picture: One Question, Three Programs](start/big-picture.md)
+
+# Part I: The Engine (Rust)
+
+- [Bytes on Disk: The GGUF Format](engine/gguf.md)
+- [Text to Numbers: Tokenization](engine/tokenizer.md)
+- [The Math Kernels](engine/kernels.md)
+- [The Transformer, One Token at a Time](engine/transformer.md)
+- [Choosing the Next Token: Sampling](engine/sampling.md)
+- [The Generation Loop and the KV Cache](engine/generation.md)
+
+# Part II: Making It Fast (CPU)
+
+- [Measure First: Profiling and the Roofline]()
+- [SIMD and Integer Dot Products]()
+- [Threads on a Hybrid CPU]()
+- [Batched Prefill: From Mat-Vec to Mat-Mat]()
+- [K-Quants and a Bigger Model]()
+
+# Part III: Serving (Go)
+
+- [The Engine Protocol]()
+- [An OpenAI-Compatible Gateway]()
+- [Streaming, Stop Strings and Cancellation]()
+- [Continuous Batching]()
+- [A Paged KV Cache]()
+- [Load Testing and Latency Percentiles]()
+
+# Part IV: Agents (Python)
+
+- [The Agent Loop]()
+- [Tools and Security]()
+- [Constrained Decoding]()
+- [Native Tool Calling]()
+- [Evals and Tracing]()
+- [MCP: Tools From Anywhere]()
+
+# Part V: The GPU (Vulkan)
+
+- [How a GPU Thinks]()
+- [Vulkan From Zero: Your First Compute Shader]()
+- [Matrix-Vector on the GPU]()
+- [Designing the Backend Seam]()
+- [The Whole Forward Pass on the GPU]()
+
+# Part VI: Shipping
+
+- [Testing Strategy]()
+- [CI and Publishing]()
+- [Where to Go Next]()
+
+---
+
+[Glossary](appendix/glossary.md)
+[Decision Log](appendix/decisions.md)
+[Reading List](appendix/reading.md)
