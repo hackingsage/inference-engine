@@ -1,0 +1,16 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2024"
+description = "A small, readable CPU LLM inference engine (GGUF, Llama-family). Learning project."
+
+# Every dependency is a decision. See docs/DECISIONS.md (7).
+[dependencies]
+memmap2 = "0.9"     # map the model file into memory instead of reading 1+ GB into a Vec
+rayon = "1"         # data-parallel loops (matmul rows, attention heads) without hand-rolled thread pools
+serde = { version = "1", features = ["derive"] }  # JSON for the engine <-> gateway protocol
+serde_json = "1"
+
+[profile.release]
+debug = "line-tables-only"  # keep symbols so profilers (samply, VTune) can show function names
+codegen-units = 1           # slower compile, better cross-function optimization of the hot loops

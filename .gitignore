@@ -1,0 +1,7 @@
+models/
+*.gguf
+engine/target/
+server/gateway.exe
+server/gateway
+__pycache__/
+*.pyc

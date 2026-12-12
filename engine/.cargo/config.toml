@@ -1,0 +1,5 @@
+# Compile for the exact CPU we run on (Core Ultra 9 185H: AVX2, FMA, AVX-VNNI, no AVX-512).
+# Without this, rustc targets baseline x86-64 (SSE2 only) and the matmul loops are ~2-4x slower.
+# Trade-off: the binary may crash with "illegal instruction" on an older CPU. Fine for a local engine.
+[build]
+rustflags = ["-C", "target-cpu=native"]

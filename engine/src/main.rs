@@ -1,0 +1,154 @@
+//! engine: a small CPU inference engine for Llama-family GGUF models.
+//!
+//!   engine info     --model m.gguf                 print metadata + tensor table (start here!)
+//!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
+//!   engine generate --model m.gguf --prompt "..."  generate text to stdout
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070]   serve the TCP protocol for the Go gateway
+//!
+//! Common options: --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
+
+mod generate;
+mod gguf;
+mod model;
+mod ops;
+mod server;
+mod tokenizer;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use generate::GenParams;
+use gguf::{Gguf, Result, Value, ggml_type_name};
+use model::{Model, State};
+use tokenizer::Tokenizer;
+
+/// `--key value` pairs. A hand-rolled parser keeps dependencies at zero (clap is the usual choice).
+struct Args {
+    cmd: String,
+    opts: HashMap<String, String>,
+}
+
+impl Args {
+    fn parse() -> Result<Args> {
+        let mut it = std::env::args().skip(1);
+        let cmd = it.next().unwrap_or_else(|| "help".into());
+        let mut opts = HashMap::new();
+        while let Some(k) = it.next() {
+            let key = k.strip_prefix("--").ok_or_else(|| format!("expected --option, got '{k}'"))?;
+            let val = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
+            opts.insert(key.to_string(), val);
+        }
+        Ok(Args { cmd, opts })
+    }
+    fn get(&self, key: &str) -> Option<&str> {
+        self.opts.get(key).map(String::as_str)
+    }
+    fn req(&self, key: &str) -> Result<&str> {
+        self.get(key).ok_or_else(|| format!("missing --{key}").into())
+    }
+    fn num<T: std::str::FromStr>(&self, key: &str, default: T) -> Result<T> {
+        match self.get(key) {
+            Some(v) => v.parse().map_err(|_| format!("--{key}: can't parse '{v}'").into()),
+            None => Ok(default),
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args = Args::parse()?;
+    if args.cmd == "help" || args.cmd == "--help" {
+        println!(
+            "{}",
+            include_str!("main.rs").lines().take(9).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+        );
+        return Ok(());
+    }
+    if let Some(n) = args.get("threads") {
+        let n: usize = n.parse().map_err(|_| "--threads must be a number")?;
+        rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+    }
+
+    let t0 = Instant::now();
+    let g = Gguf::open(Path::new(args.req("model")?))?;
+    if args.cmd == "info" {
+        return info(&g);
+    }
+    let tok = Tokenizer::from_gguf(&g)?;
+    if args.cmd == "tokenize" {
+        for id in tok.encode(args.req("prompt")?) {
+            println!("{id:>7}  {:?}", tok.token_text(id));
+        }
+        return Ok(());
+    }
+
+    let model = Model::load(&g)?;
+    let mut state = State::new(&model.cfg, args.num("ctx", 2048)?);
+    eprintln!(
+        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads",
+        model.cfg.n_layers,
+        model.cfg.dim,
+        model.cfg.vocab_size,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        state.ctx,
+        state.kv_cache_bytes() as f64 / (1 << 20) as f64,
+        rayon::current_num_threads()
+    );
+
+    match args.cmd.as_str() {
+        "generate" => {
+            let params = GenParams {
+                max_tokens: args.num("max-tokens", 256)?,
+                temperature: args.num("temperature", 0.7)?,
+                top_p: args.num("top-p", 0.9)?,
+                seed: args.num("seed", 42)?,
+            };
+            let stats = generate::generate(&model, &tok, &mut state, args.req("prompt")?, &params, |t| {
+                print!("{t}");
+                std::io::stdout().flush().is_ok()
+            })?;
+            eprintln!(
+                "\n[prompt {} tokens in {:.0} ms | {} tokens at {:.2} tok/s | {}]",
+                stats.prompt_tokens,
+                stats.prefill_ms,
+                stats.completion_tokens,
+                stats.decode_tok_per_s(),
+                stats.finish_reason
+            );
+            Ok(())
+        }
+        "serve" => server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut state),
+        other => Err(format!("unknown command '{other}' (try: engine help)").into()),
+    }
+}
+
+fn info(g: &Gguf) -> Result<()> {
+    println!("GGUF v{}  |  {} metadata keys  |  {} tensors\n", g.version, g.meta.len(), g.tensors.len());
+    let mut keys: Vec<_> = g.meta.keys().collect();
+    keys.sort();
+    for k in keys {
+        let v = match &g.meta[k] {
+            Value::Arr(a) => format!("[array of {}]", a.len()),
+            Value::Str(s) if s.len() > 80 => format!("{:?}...", &s[..s.floor_char_boundary(80)]),
+            other => format!("{other:?}"),
+        };
+        println!("{k:45} {v}");
+    }
+    println!();
+    let mut total = 0u64;
+    for t in &g.tensors {
+        let n: u64 = t.dims.iter().product();
+        total += n;
+        println!("{:32} {:8} {:?}", t.name, ggml_type_name(t.ggml_type), t.dims);
+    }
+    println!("\n{:.1} M parameters", total as f64 / 1e6);
+    Ok(())
+}

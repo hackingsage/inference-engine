@@ -1,0 +1,257 @@
+//! The math kernels. Almost all inference time is spent in `matmul`, so this file is where
+//! performance work happens (and where a Vulkan backend will plug in later: see docs/concepts/vulkan-roadmap.md).
+//!
+//! A "weight row" is stored in its on-disk format (F16, Q8_0, ...) and dequantized on the fly
+//! inside the dot product. We never expand the whole model to f32: that would need 4x the memory
+//! and, worse, 4x the memory *bandwidth*, which is the real bottleneck of token generation.
+
+use rayon::prelude::*;
+
+use crate::gguf::DType;
+
+/// IEEE 754 half -> single precision, by hand so you can see the bit layout:
+/// f16 = 1 sign | 5 exponent (bias 15) | 10 mantissa;  f32 = 1 | 8 (bias 127) | 23.
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 if mant == 0 => sign, // +-0
+        0 => {
+            // Subnormal: value = mant * 2^-24. Shift until the implicit leading 1 appears.
+            let mut e = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (mant << 13), // inf / NaN
+        _ => sign | ((exp + 127 - 15) << 23) | (mant << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// bfloat16 is just the top 16 bits of an f32, so conversion is a shift.
+#[inline]
+pub fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+#[inline]
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+/// Sum with 8 independent accumulators. A single `acc += a*b` chain forces the CPU to wait for each
+/// add (floating-point addition isn't associative, so the compiler can't reorder it). Eight lanes
+/// let LLVM emit one 256-bit AVX2 FMA per step.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let chunks = a.len() / 8 * 8;
+    for (ca, cb) in a[..chunks].chunks_exact(8).zip(b[..chunks].chunks_exact(8)) {
+        for k in 0..8 {
+            acc[k] += ca[k] * cb[k];
+        }
+    }
+    let tail: f32 = a[chunks..].iter().zip(&b[chunks..]).map(|(x, y)| x * y).sum();
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Dot product of one stored weight row with an f32 activation vector.
+pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
+    match dtype {
+        DType::F32 => {
+            let mut acc = [0f32; 8];
+            for (i, (b, xv)) in row.chunks_exact(4).zip(x).enumerate() {
+                acc[i % 8] += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * xv;
+            }
+            acc.iter().sum()
+        }
+        DType::F16 | DType::BF16 => {
+            let cvt = if dtype == DType::F16 { f16_to_f32 } else { bf16_to_f32 };
+            let mut acc = [0f32; 8];
+            for (i, (b, xv)) in row.chunks_exact(2).zip(x).enumerate() {
+                acc[i % 8] += cvt(le16(b)) * xv;
+            }
+            acc.iter().sum()
+        }
+        DType::Q8_0 => {
+            // Per block: d * sum(q_i * x_i). The scale is factored out of the inner loop.
+            let mut acc = [0f32; 8];
+            for (blk, xs) in row.chunks_exact(34).zip(x.chunks_exact(32)) {
+                let d = f16_to_f32(le16(blk));
+                let qs = &blk[2..34];
+                let mut s = [0f32; 8];
+                for j in 0..32 {
+                    s[j % 8] += (qs[j] as i8) as f32 * xs[j];
+                }
+                for k in 0..8 {
+                    acc[k] += d * s[k];
+                }
+            }
+            acc.iter().sum()
+        }
+        DType::Q4_0 => {
+            // Byte j holds weight j in its low nibble and weight j+16 in its high nibble, offset by 8.
+            let mut acc = 0f32;
+            for (blk, xs) in row.chunks_exact(18).zip(x.chunks_exact(32)) {
+                let d = f16_to_f32(le16(blk));
+                let qs = &blk[2..18];
+                let mut s = [0f32; 8];
+                for j in 0..16 {
+                    let lo = (qs[j] & 0x0f) as i32 - 8;
+                    let hi = (qs[j] >> 4) as i32 - 8;
+                    s[j % 8] += lo as f32 * xs[j] + hi as f32 * xs[j + 16];
+                }
+                acc += d * s.iter().sum::<f32>();
+            }
+            acc
+        }
+    }
+}
+
+/// Expand one stored row to f32 (used for embedding lookup and small norm vectors).
+pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
+    match dtype {
+        DType::F32 => {
+            for (o, b) in out.iter_mut().zip(row.chunks_exact(4)) {
+                *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+        DType::F16 => out.iter_mut().zip(row.chunks_exact(2)).for_each(|(o, b)| *o = f16_to_f32(le16(b))),
+        DType::BF16 => out.iter_mut().zip(row.chunks_exact(2)).for_each(|(o, b)| *o = bf16_to_f32(le16(b))),
+        DType::Q8_0 => {
+            for (blk, os) in row.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+                let d = f16_to_f32(le16(blk));
+                for j in 0..32 {
+                    os[j] = d * (blk[2 + j] as i8) as f32;
+                }
+            }
+        }
+        DType::Q4_0 => {
+            for (blk, os) in row.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
+                let d = f16_to_f32(le16(blk));
+                for j in 0..16 {
+                    os[j] = d * ((blk[2 + j] & 0x0f) as i32 - 8) as f32;
+                    os[j + 16] = d * ((blk[2 + j] >> 4) as i32 - 8) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// A 2-D weight matrix in storage format: `rows` rows of `cols` elements, borrowed from the mmap.
+#[derive(Clone, Copy)]
+pub struct Weight<'a> {
+    pub dtype: DType,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_bytes: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> Weight<'a> {
+    pub fn row(&self, i: usize) -> &'a [u8] {
+        &self.data[i * self.row_bytes..(i + 1) * self.row_bytes]
+    }
+}
+
+/// out = W @ x. One output per weight row; rows are split across CPU threads by rayon.
+/// For a single token this is a matrix-*vector* product: every weight byte is read once and used
+/// for 2 FLOPs, so speed is bounded by memory bandwidth, not compute. (Batching fixes that.)
+pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32]) {
+    assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
+    assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+    out.par_iter_mut()
+        .with_min_len(16) // don't spawn a task per row: scheduling would cost more than the dot product
+        .enumerate()
+        .for_each(|(i, o)| *o = dot_row(w.dtype, w.row(i), x));
+}
+
+/// RMSNorm (Zhang & Sennrich, 2019): x * w / sqrt(mean(x^2) + eps). LayerNorm without the mean.
+pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
+    let ss = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ss + eps).sqrt();
+    for ((o, xv), wv) in out.iter_mut().zip(x).zip(w) {
+        *o = xv * inv * wv;
+    }
+}
+
+/// Numerically stable softmax: subtracting the max keeps exp() from overflowing.
+pub fn softmax(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    for v in x.iter_mut() {
+        *v /= sum;
+    }
+}
+
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_known_values() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0); // largest f16
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24)); // smallest subnormal
+        assert_eq!(f16_to_f32(0x8000), -0.0);
+        assert!(f16_to_f32(0x7c00).is_infinite());
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn dot_matches_naive() {
+        let a: Vec<f32> = (0..37).map(|i| i as f32 * 0.5).collect();
+        let b: Vec<f32> = (0..37).map(|i| 1.0 - i as f32 * 0.1).collect();
+        let naive: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+        assert!((dot(&a, &b) - naive).abs() < 1e-3);
+    }
+
+    /// Quantized dot product must equal dequantize-then-dot.
+    #[test]
+    fn q8_0_and_q4_0_dot_match_dequant() {
+        let x: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin()).collect();
+        // Two Q8_0 blocks, scale 0.5 (f16 0x3800) and 2.0 (0x4000).
+        let mut q8 = Vec::new();
+        for (scale, base) in [(0x3800u16, 0i32), (0x4000, 50)] {
+            q8.extend_from_slice(&scale.to_le_bytes());
+            q8.extend((0..32).map(|j| (base - j * 3) as i8 as u8));
+        }
+        // Two Q4_0 blocks.
+        let mut q4 = Vec::new();
+        for scale in [0x3c00u16, 0x3400] {
+            q4.extend_from_slice(&scale.to_le_bytes());
+            q4.extend((0..16u8).map(|j| (j % 16) | ((15 - j) << 4)));
+        }
+        for (dtype, row) in [(DType::Q8_0, q8), (DType::Q4_0, q4)] {
+            let mut deq = vec![0f32; 64];
+            dequant_row(dtype, &row, &mut deq);
+            let want: f32 = deq.iter().zip(&x).map(|(a, b)| a * b).sum();
+            let got = dot_row(dtype, &row, &x);
+            assert!((got - want).abs() < 1e-3, "{dtype:?}: {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn softmax_sums_to_one_and_survives_large_inputs() {
+        let mut v = vec![1000.0, 1001.0, 1002.0];
+        softmax(&mut v);
+        assert!((v.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!(v[2] > v[1] && v[1] > v[0]);
+    }
+}

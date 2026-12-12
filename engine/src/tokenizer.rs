@@ -1,0 +1,329 @@
+//! Byte-level BPE tokenizer (the GPT-2 family: SmolLM2, Llama 3, Qwen, ...), loaded from GGUF metadata.
+//!
+//! Encoding has four stages:
+//!   1. Split out special tokens ("<|im_start|>") so they become single ids, never BPE'd.
+//!   2. Pre-tokenize: split text into "words" with GPT-2's regex rules (re-implemented by hand below).
+//!   3. Map each UTF-8 byte to a printable unicode char (GPT-2's `bytes_to_unicode`), so every
+//!      possible byte sequence has a spelling in the vocabulary and there is no "unknown" token.
+//!   4. BPE: repeatedly merge the adjacent pair with the lowest merge rank until none applies.
+//!
+//! Not supported: SentencePiece vocabularies (`tokenizer.ggml.model == "llama"`, e.g. TinyLlama,
+//! Llama 2) and Llama 3's exact pre-tokenizer regex. Both are journey exercises.
+
+use std::collections::HashMap;
+
+use crate::gguf::{Gguf, Result, Value};
+
+pub struct Tokenizer {
+    vocab: Vec<String>,
+    ids: HashMap<String, u32>,
+    /// (left id, right id) -> (rank, merged id). Lower rank = learned earlier = merged first.
+    merges: HashMap<(u32, u32), (u32, u32)>,
+    /// Control / user-defined tokens matched literally in the input text.
+    special: Vec<(String, u32)>,
+    is_control: Vec<bool>,
+    pub bos: Option<u32>,
+    pub add_bos: bool,
+    /// Tokens that end generation (EOS plus chat "end of turn" markers).
+    pub eog: Vec<u32>,
+    split_digits: bool,
+    byte_enc: [char; 256],
+    byte_dec: HashMap<char, u8>,
+}
+
+/// GPT-2's byte -> unicode table. Printable Latin-1 bytes map to themselves; the other 68
+/// (control chars, space, ...) are shifted to U+0100 and up. So ' ' becomes 'Ġ' and '\n' becomes 'Ċ'.
+fn byte_encoder() -> [char; 256] {
+    let mut map = ['\0'; 256];
+    let mut n = 0u32;
+    for b in 0..256u32 {
+        let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+        map[b as usize] = if printable {
+            char::from_u32(b).unwrap()
+        } else {
+            n += 1;
+            char::from_u32(255 + n).unwrap()
+        };
+    }
+    map
+}
+
+impl Tokenizer {
+    pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
+        let model = g.get("tokenizer.ggml.model").and_then(Value::as_str).unwrap_or("?");
+        if model != "gpt2" {
+            return Err(format!(
+                "tokenizer model '{model}' not supported (only byte-level BPE 'gpt2'; SentencePiece is a journey exercise)"
+            )
+            .into());
+        }
+        let strs = |key: &str| -> Result<Vec<String>> {
+            let arr = g.get(key).and_then(Value::as_arr).ok_or_else(|| format!("missing {key}"))?;
+            Ok(arr.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect())
+        };
+        let vocab = strs("tokenizer.ggml.tokens")?;
+        let ids: HashMap<String, u32> = vocab.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+
+        let mut merges = HashMap::new();
+        for (rank, m) in strs("tokenizer.ggml.merges")?.iter().enumerate() {
+            let Some((a, b)) = m.split_once(' ') else { continue };
+            if let (Some(&ia), Some(&ib), Some(&im)) = (ids.get(a), ids.get(b), ids.get(&format!("{a}{b}"))) {
+                merges.insert((ia, ib), (rank as u32, im));
+            }
+        }
+
+        // token_type: 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte
+        let types: Vec<u64> = g
+            .get("tokenizer.ggml.token_type")
+            .and_then(Value::as_arr)
+            .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(1)).collect())
+            .unwrap_or_else(|| vec![1; vocab.len()]);
+        let is_control: Vec<bool> = (0..vocab.len()).map(|i| types.get(i) == Some(&3)).collect();
+        let mut special: Vec<(String, u32)> = vocab
+            .iter()
+            .enumerate()
+            .filter(|&(i, t)| matches!(types.get(i), Some(3 | 4)) && !t.is_empty())
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        special.sort_by_key(|(s, _)| std::cmp::Reverse(s.len())); // longest match wins
+
+        let id_of = |key: &str| g.get(key).and_then(Value::as_u64).map(|v| v as u32);
+        let eos = id_of("tokenizer.ggml.eos_token_id").ok_or("missing eos_token_id")?;
+        let mut eog = vec![eos];
+        if let Some(e) = id_of("tokenizer.ggml.eot_token_id") {
+            eog.push(e);
+        }
+        // Chat models end a turn with these even when EOS is something else.
+        for marker in ["<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<|endoftext|>"] {
+            if let Some(&id) = ids.get(marker) {
+                eog.push(id);
+            }
+        }
+
+        let byte_enc = byte_encoder();
+        Ok(Tokenizer {
+            bos: id_of("tokenizer.ggml.bos_token_id"),
+            add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(false),
+            split_digits: g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("smollm"),
+            byte_dec: byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect(),
+            byte_enc,
+            vocab,
+            ids,
+            merges,
+            special,
+            is_control,
+            eog,
+        })
+    }
+
+    pub fn token_text(&self, id: u32) -> &str {
+        self.vocab.get(id as usize).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.add_bos {
+            if let Some(b) = self.bos {
+                if !self.special.iter().any(|(s, id)| *id == b && text.starts_with(s.as_str())) {
+                    out.push(b);
+                }
+            }
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            // Earliest special token in the remaining text (ties: the longest, thanks to the sort).
+            let next = self
+                .special
+                .iter()
+                .filter_map(|(s, id)| rest.find(s.as_str()).map(|pos| (pos, *id, s.len())))
+                .min_by_key(|&(pos, _, _)| pos);
+            match next {
+                Some((pos, id, len)) => {
+                    self.encode_plain(&rest[..pos], &mut out);
+                    out.push(id);
+                    rest = &rest[pos + len..];
+                }
+                None => {
+                    self.encode_plain(rest, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        for word in pretokenize(text, self.split_digits) {
+            let mapped: String = word.bytes().map(|b| self.byte_enc[b as usize]).collect();
+            self.bpe(&mapped, out);
+        }
+    }
+
+    /// Greedy BPE over token ids. O(n^2) per word, fine because words are short.
+    /// (Faster: a priority queue over pairs + linked list of symbols, as in tiktoken/HF tokenizers.)
+    fn bpe(&self, word: &str, out: &mut Vec<u32>) {
+        let mut syms: Vec<u32> =
+            word.chars().filter_map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied()).collect();
+        loop {
+            let best = syms
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| self.merges.get(&(w[0], w[1])).map(|&(rank, id)| (rank, i, id)))
+                .min();
+            let Some((_, i, id)) = best else { break };
+            syms[i] = id;
+            syms.remove(i + 1);
+        }
+        out.extend(syms);
+    }
+
+    /// Raw bytes of one token. Bytes, not a String: a multi-byte character (emoji, Hindi) is often
+    /// split across tokens, so a single token's bytes may not be valid UTF-8 on their own.
+    pub fn decode_bytes(&self, id: u32) -> Vec<u8> {
+        let text = self.token_text(id);
+        if self.is_control.get(id as usize) == Some(&true) {
+            return text.as_bytes().to_vec();
+        }
+        let mut out = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            match self.byte_dec.get(&c) {
+                Some(&b) => out.push(b),
+                None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+        }
+        out
+    }
+}
+
+/// Turns a stream of token bytes into valid UTF-8 text chunks, holding back incomplete characters.
+#[derive(Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&self.pending[..valid]).unwrap());
+                    match e.error_len() {
+                        None => {
+                            // Incomplete character at the end: keep it for the next token.
+                            self.pending.drain(..valid);
+                            return out;
+                        }
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// GPT-2's pre-tokenizer, written as a scanner instead of a regex. The original regex is
+///   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+/// Rust's `regex` crate has no lookahead (`(?!\S)`), which is one reason to hand-write it.
+/// `split_digits` (SmolLM2) first isolates every digit, as HF's `Digits(individual_digits=true)` does.
+pub fn pretokenize(text: &str, split_digits: bool) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| cs.get(i).map(|&(_, c)| c);
+    let byte = |i: usize| cs.get(i).map_or(text.len(), |&(b, _)| b);
+    // shortcut: is_alphabetic() is Unicode "Alphabetic" (letters + some combining marks), not exactly
+    // \p{L}; Indic vowel signs split differently than HF. Upgrade with a \p{L} table if you need exact ids.
+    let letter = |c: char| c.is_alphabetic();
+    let number = |c: char| c.is_numeric();
+    let other = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let start = i;
+        let c = cs[i].1;
+        let sp = (c == ' ') as usize; // the optional leading space in " ?X+"
+        if c == '\'' {
+            let rest = &text[byte(i + 1)..];
+            if let Some(s) = ["re", "ve", "ll", "s", "t", "m", "d"].iter().find(|s| rest.starts_with(**s)) {
+                i += 1 + s.len();
+                out.push(&text[byte(start)..byte(i)]);
+                continue;
+            }
+        }
+        if at(i + sp).is_some_and(letter) {
+            i += sp;
+            while at(i).is_some_and(letter) {
+                i += 1;
+            }
+        } else if split_digits && number(c) {
+            i += 1;
+        } else if !split_digits && at(i + sp).is_some_and(number) {
+            i += sp;
+            while at(i).is_some_and(number) {
+                i += 1;
+            }
+        } else if at(i + sp).is_some_and(other) {
+            i += sp;
+            while at(i).is_some_and(other) {
+                i += 1;
+            }
+        } else {
+            // Whitespace run. `\s+(?!\S)`: if more text follows, leave the last whitespace char so it
+            // can attach to the next word (" world"). With split_digits, a digit ends the segment.
+            while at(i).is_some_and(char::is_whitespace) {
+                i += 1;
+            }
+            let followed_by_text = i < n && !(split_digits && number(cs[i].1));
+            if followed_by_text && i - start > 1 {
+                i -= 1;
+            }
+        }
+        out.push(&text[byte(start)..byte(i)]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretokenize_gpt2_rules() {
+        assert_eq!(pretokenize("Hello world", false), ["Hello", " world"]);
+        assert_eq!(pretokenize("I'm  fine!!", false), ["I", "'m", " ", " fine", "!!"]);
+        assert_eq!(pretokenize("a\n\nb", false), ["a", "\n", "\n", "b"]);
+        assert_eq!(pretokenize("x   ", false), ["x", "   "]);
+        assert_eq!(pretokenize("year 2024", false), ["year", " 2024"]);
+        assert_eq!(pretokenize("year 2024", true), ["year", " ", "2", "0", "2", "4"]);
+    }
+
+    #[test]
+    fn byte_encoder_is_a_bijection() {
+        let enc = byte_encoder();
+        let unique: std::collections::HashSet<char> = enc.iter().copied().collect();
+        assert_eq!(unique.len(), 256);
+        assert_eq!(enc[b' ' as usize], 'Ġ');
+        assert_eq!(enc[b'\n' as usize], 'Ċ');
+        assert_eq!(enc[b'a' as usize], 'a');
+    }
+
+    #[test]
+    fn utf8_stream_holds_partial_chars() {
+        let mut s = Utf8Stream::default();
+        let snake = "🐍".as_bytes(); // 4 bytes
+        assert_eq!(s.push(&snake[..2]), "");
+        assert_eq!(s.push(&snake[2..]), "🐍");
+        assert_eq!(s.push(&[0xff, b'a']), "\u{FFFD}a");
+    }
+}
