@@ -12,6 +12,7 @@
 
 mod bench;
 mod generate;
+mod kv;
 mod gguf;
 #[cfg(feature = "vulkan")]
 mod gpu;

@@ -28,26 +28,26 @@ pub struct Config {
     pub norm_eps: f32,
 }
 
-struct Layer<'a> {
-    attn_norm: Vec<f32>,
-    wq: Weight<'a>,
-    wk: Weight<'a>,
-    wv: Weight<'a>,
-    wo: Weight<'a>,
-    ffn_norm: Vec<f32>,
-    w_gate: Weight<'a>,
-    w_up: Weight<'a>,
-    w_down: Weight<'a>,
+pub(crate) struct Layer<'a> {
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) wq: Weight<'a>,
+    pub(crate) wk: Weight<'a>,
+    pub(crate) wv: Weight<'a>,
+    pub(crate) wo: Weight<'a>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) w_gate: Weight<'a>,
+    pub(crate) w_up: Weight<'a>,
+    pub(crate) w_down: Weight<'a>,
 }
 
 pub struct Model<'a> {
     pub cfg: Config,
-    tok_embd: Weight<'a>,
-    layers: Vec<Layer<'a>>,
-    out_norm: Vec<f32>,
-    output: Weight<'a>,
+    pub(crate) tok_embd: Weight<'a>,
+    pub(crate) layers: Vec<Layer<'a>>,
+    pub(crate) out_norm: Vec<f32>,
+    pub(crate) output: Weight<'a>,
     /// RoPE inverse frequency per dimension pair: theta^(-2i/head_dim) / freq_factor[i].
-    rope_inv_freq: Vec<f32>,
+    pub(crate) rope_inv_freq: Vec<f32>,
 }
 
 /// Look up a 2-D weight and check its shape. GGUF dims are [cols, rows] (row length first).
@@ -317,7 +317,7 @@ impl<'a> Model<'a> {
     /// proportional to the position. The dot product q.k then depends only on the *relative* distance.
     /// GGUF's Llama converter permutes Q/K weights so adjacent pairs are rotated (llama.cpp "NORM" mode).
     // ANCHOR: rope
-    fn rope(&self, v: &mut [f32], pos: usize) {
+    pub(crate) fn rope(&self, v: &mut [f32], pos: usize) {
         for head in v.chunks_exact_mut(self.cfg.head_dim) {
             for (pair, &inv) in head.chunks_exact_mut(2).zip(&self.rope_inv_freq) {
                 let (sin, cos) = (pos as f32 * inv).sin_cos();
@@ -337,7 +337,7 @@ impl<'a> Model<'a> {
 pub const PREFILL_CHUNK: usize = 64;
 
 /// RMSNorm applied to each `dim`-wide row of a token-major batch.
-fn rmsnorm_rows(out: &mut [f32], x: &[f32], w: &[f32], eps: f32, dim: usize) {
+pub(crate) fn rmsnorm_rows(out: &mut [f32], x: &[f32], w: &[f32], eps: f32, dim: usize) {
     out.chunks_exact_mut(dim).zip(x.chunks_exact(dim)).for_each(|(o, xr)| rmsnorm(o, xr, w, eps));
 }
 
