@@ -56,13 +56,25 @@ cd ..; python -m agent "What is 17.5% of 2480?"                                 
 curl.exe -N http://127.0.0.1:8080/v1/chat/completions -d '{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'
 ```
 
+## More tools
+
+```powershell
+.\engine\target\release\engine bench --model models\smollm2-1.7b-instruct-q4_k_m.gguf   # roofline + prefill/decode speed
+$env:IE_KERNELS="float"   # or scalar | avx2 | vnni: compare kernel generations (see book Part II)
+cd server; go run ./cmd/loadgen -url http://127.0.0.1:8080/v1/chat/completions -concurrency 4 -requests 20   # TTFT / latency percentiles
+python -m agent.evals --url http://127.0.0.1:8080/v1          # 20-task agent eval suite
+python -m agent "Read notes.txt" --workspace agent\evals\workspace --trace run.jsonl; python -m agent.trace run.jsonl
+python -m agent "Count the words in: hello big world" --mcp "python agent/examples/mcp_echo_server.py"   # MCP tools
+```
+
 ## Tests
 
 ```powershell
 cd engine; cargo test --release                       # kernels, f16, tokenizer rules, sampler
 cd server; go test -race ./...                        # gateway against a fake engine
-python -m unittest discover -s agent/tests -t .       # tools sandbox, agent loop with a fake LLM
+python -m unittest discover -s agent/tests -t .       # tools sandbox, loop, tracing, evals, MCP (fake LLM)
 python engine/tests/check_tokenizer.py models/smollm2-360m-instruct-q8_0.gguf models/tokenizer.json   # diff vs Hugging Face
+python engine/tests/check_quants.py models/smollm2-1.7b-instruct-q4_k_m.gguf   # dequant vs llama.cpp's gguf-py
 ```
 
 ## Repo map

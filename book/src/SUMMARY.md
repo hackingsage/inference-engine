@@ -32,16 +32,16 @@
 - [Streaming, Stop Strings and Cancellation]()
 - [Continuous Batching]()
 - [A Paged KV Cache]()
-- [Load Testing and Latency Percentiles]()
+- [Load Testing and Latency Percentiles](serving/load-testing.md)
 
 # Part IV: Agents (Python)
 
-- [The Agent Loop]()
-- [Tools and Security]()
+- [The Agent Loop](agents/agent-loop.md)
+- [Tools and Security](agents/tools-security.md)
 - [Constrained Decoding]()
 - [Native Tool Calling]()
-- [Evals and Tracing]()
-- [MCP: Tools From Anywhere]()
+- [Evals and Tracing](agents/evals-tracing.md)
+- [MCP: Tools From Anywhere](agents/mcp.md)
 
 # Part V: The GPU (Vulkan)
 

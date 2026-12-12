@@ -82,8 +82,11 @@ def default_tools(workspace: str | Path) -> dict[str, Tool]:
     tools = [
         Tool("calculator", "Evaluate an arithmetic expression, e.g. '(3 + 4) * 2.5'.",
              {"expression": "string"}, calculator),
-        Tool("list_dir", "List files in a directory of the workspace.", {"path": "string"}, ws.list_dir),
-        Tool("read_file", "Read a text file from the workspace.", {"path": "string"}, ws.read_file),
+        # Small models guess absolute paths like "/workspace" unless told otherwise (seen with SmolLM2-1.7B).
+        Tool("list_dir", "List files in a workspace directory. Paths are relative; use '.' for the top level.",
+             {"path": "string"}, ws.list_dir),
+        Tool("read_file", "Read a text file. Path is relative to the workspace, e.g. 'notes.txt' or 'data/a.csv'.",
+             {"path": "string"}, ws.read_file),
         Tool("now", "Current local date and time.", {},
              lambda: datetime.datetime.now().isoformat(timespec="seconds")),
     ]

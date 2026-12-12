@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 book/book/
 .claude/worktrees/
+eval-report.json
+eval-traces/
+*.trace.jsonl
