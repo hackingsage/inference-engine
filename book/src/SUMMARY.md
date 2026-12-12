@@ -19,11 +19,11 @@
 
 # Part II: Making It Fast (CPU)
 
-- [Measure First: Profiling and the Roofline]()
-- [SIMD and Integer Dot Products]()
-- [Threads on a Hybrid CPU]()
-- [Batched Prefill: From Mat-Vec to Mat-Mat]()
-- [K-Quants and a Bigger Model]()
+- [Measure First: Profiling and the Roofline](perf/measure.md)
+- [SIMD and Integer Dot Products](perf/simd.md)
+- [Threads on a Hybrid CPU](perf/threads.md)
+- [Batched Prefill: From Mat-Vec to Mat-Mat](perf/prefill.md)
+- [K-Quants and a Bigger Model](perf/kquants.md)
 
 # Part III: Serving (Go)
 

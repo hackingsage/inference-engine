@@ -9,7 +9,7 @@
 //! Read alongside Karpathy's llama2.c `forward()`; this is the same algorithm reading GGUF weights.
 
 use crate::gguf::{DType, Gguf, Result, Value};
-use crate::ops::{self, Weight, dequant_row, matmul, rmsnorm, silu, softmax};
+use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, silu, softmax};
 use crate::quant::QVec;
 use rayon::prelude::*;
 
@@ -170,11 +170,17 @@ impl<'a> Model<'a> {
             // ---- attention ----
             rmsnorm(&mut s.xb, &s.x, &layer.attn_norm, c.norm_eps);
             s.xq.quantize(&s.xb); // int8 copy of the input, shared by the next three matmuls (Part II)
-            matmul(&mut s.q, &layer.wq, &s.xb, &s.xq);
             let cache_off = l * s.ctx * kv_dim + pos * kv_dim;
-            // Write K and V for this position straight into the cache.
-            matmul(&mut s.key_cache[cache_off..cache_off + kv_dim], &layer.wk, &s.xb, &s.xq);
-            matmul(&mut s.value_cache[cache_off..cache_off + kv_dim], &layer.wv, &s.xb, &s.xq);
+            // Q, K, V in one parallel region; K and V go straight into the cache.
+            matmul_fused(
+                &mut [
+                    (&mut s.q, &layer.wq),
+                    (&mut s.key_cache[cache_off..cache_off + kv_dim], &layer.wk),
+                    (&mut s.value_cache[cache_off..cache_off + kv_dim], &layer.wv),
+                ],
+                &s.xb,
+                &s.xq,
+            );
             self.rope(&mut s.q, pos);
             self.rope(&mut s.key_cache[cache_off..cache_off + kv_dim], pos);
 
@@ -204,8 +210,7 @@ impl<'a> Model<'a> {
             // ---- feed-forward (SwiGLU) ----
             rmsnorm(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
             s.xq.quantize(&s.xb);
-            matmul(&mut s.hb, &layer.w_gate, &s.xb, &s.xq);
-            matmul(&mut s.hb2, &layer.w_up, &s.xb, &s.xq);
+            matmul_fused(&mut [(&mut s.hb, &layer.w_gate), (&mut s.hb2, &layer.w_up)], &s.xb, &s.xq);
             s.hb.iter_mut().zip(&s.hb2).for_each(|(g, u)| *g = silu(*g) * u);
             s.xq.quantize(&s.hb);
             matmul(&mut s.xb, &layer.w_down, &s.hb, &s.xq);
@@ -218,6 +223,95 @@ impl<'a> Model<'a> {
         &mut s.logits
     }
     // ANCHOR_END: forward
+
+    // ANCHOR: prefill
+    /// Batched prefill: run `tokens` (at positions start..start+len) through the network together,
+    /// PREFILL_CHUNK tokens at a time. Same math as `forward`, but every matmul sees a whole chunk,
+    /// so each weight is read once per chunk instead of once per token. Returns the logits of the
+    /// last token only: earlier positions predict tokens we already know.
+    pub fn forward_prefill<'s>(&self, s: &'s mut State, tokens: &[u32], start: usize) -> &'s mut [f32] {
+        let c = &self.cfg;
+        let (hd, q_dim, kv_dim) = (c.head_dim, c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
+        let kv_mul = c.n_heads / c.n_kv_heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+        assert!(!tokens.is_empty() && start + tokens.len() <= s.ctx, "prefill beyond allocated context");
+
+        for (ci, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
+            let n = chunk.len();
+            let p0 = start + ci * PREFILL_CHUNK; // position of the chunk's first token
+            // Chunk-sized scratch. Allocated per chunk: prefill is throughput-bound, and these
+            // allocations are microseconds next to milliseconds of matmuls.
+            let mut x = vec![0f32; n * c.dim];
+            let mut xb = vec![0f32; n * c.dim];
+            let (mut q, mut k, mut v) = (vec![0f32; n * q_dim], vec![0f32; n * kv_dim], vec![0f32; n * kv_dim]);
+            let mut att_out = vec![0f32; n * q_dim];
+            let (mut hb, mut hb2) = (vec![0f32; n * c.hidden_dim], vec![0f32; n * c.hidden_dim]);
+            let mut xq = QVec::default();
+
+            for (t, &tok) in chunk.iter().enumerate() {
+                dequant_row(self.tok_embd.dtype, self.tok_embd.row(tok as usize), &mut x[t * c.dim..(t + 1) * c.dim]);
+            }
+
+            for (l, layer) in self.layers.iter().enumerate() {
+                // ---- attention ----
+                rmsnorm_rows(&mut xb, &x, &layer.attn_norm, c.norm_eps, c.dim);
+                xq.quantize(&xb);
+                matmul_batch(&mut q, &layer.wq, &xb, &xq, n);
+                matmul_batch(&mut k, &layer.wk, &xb, &xq, n);
+                matmul_batch(&mut v, &layer.wv, &xb, &xq, n);
+                let layer_off = l * s.ctx * kv_dim;
+                for t in 0..n {
+                    let pos = p0 + t;
+                    self.rope(&mut q[t * q_dim..(t + 1) * q_dim], pos);
+                    self.rope(&mut k[t * kv_dim..(t + 1) * kv_dim], pos);
+                }
+                // Write the whole chunk's K and V into the cache before anyone attends.
+                let dst = layer_off + p0 * kv_dim..layer_off + (p0 + n) * kv_dim;
+                s.key_cache[dst.clone()].copy_from_slice(&k);
+                s.value_cache[dst].copy_from_slice(&v);
+
+                // One task per (token, head). Token t may only see positions <= p0 + t: this
+                // bound IS the causal mask, written as a loop limit instead of a -inf matrix.
+                let (layer_k, layer_v) = (&s.key_cache[layer_off..], &s.value_cache[layer_off..]);
+                let q = &q;
+                att_out.par_chunks_mut(hd).enumerate().for_each(|(i, out)| {
+                    let (t, h) = (i / c.n_heads, i % c.n_heads);
+                    let last = p0 + t;
+                    let qh = &q[t * q_dim + h * hd..][..hd];
+                    let kv_off = (h / kv_mul) * hd;
+                    let mut att: Vec<f32> =
+                        (0..=last).map(|p| ops::dot(qh, &layer_k[p * kv_dim + kv_off..][..hd]) * scale).collect();
+                    softmax(&mut att);
+                    out.fill(0.0);
+                    for (p, a) in att.iter().enumerate() {
+                        let vv = &layer_v[p * kv_dim + kv_off..][..hd];
+                        out.iter_mut().zip(vv).for_each(|(o, vv)| *o += a * vv);
+                    }
+                });
+                xq.quantize(&att_out);
+                matmul_batch(&mut xb, &layer.wo, &att_out, &xq, n);
+                x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);
+
+                // ---- feed-forward ----
+                rmsnorm_rows(&mut xb, &x, &layer.ffn_norm, c.norm_eps, c.dim);
+                xq.quantize(&xb);
+                matmul_batch(&mut hb, &layer.w_gate, &xb, &xq, n);
+                matmul_batch(&mut hb2, &layer.w_up, &xb, &xq, n);
+                hb.iter_mut().zip(&hb2).for_each(|(g, u)| *g = silu(*g) * u);
+                xq.quantize(&hb);
+                matmul_batch(&mut xb, &layer.w_down, &hb, &xq, n);
+                x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);
+            }
+            // Keep the last token's residual stream for the output head.
+            s.x.copy_from_slice(&x[(n - 1) * c.dim..]);
+        }
+
+        rmsnorm(&mut s.xb, &s.x, &self.out_norm, c.norm_eps);
+        s.xq.quantize(&s.xb);
+        matmul(&mut s.logits, &self.output, &s.xb, &s.xq);
+        &mut s.logits
+    }
+    // ANCHOR_END: prefill
 
     /// Rotary position embedding: rotate each (even, odd) pair of a head's dimensions by an angle
     /// proportional to the position. The dot product q.k then depends only on the *relative* distance.
@@ -238,6 +332,15 @@ impl<'a> Model<'a> {
 
 /// Activations and KV cache for one sequence. Allocated once and reused for every token.
 // ANCHOR: state
+/// Tokens per prefill chunk: bounds scratch memory (n x hidden_dim floats) and keeps the chunk's
+/// int8 activations (n x dim bytes) inside the L2 cache while each weight row is reused.
+pub const PREFILL_CHUNK: usize = 64;
+
+/// RMSNorm applied to each `dim`-wide row of a token-major batch.
+fn rmsnorm_rows(out: &mut [f32], x: &[f32], w: &[f32], eps: f32, dim: usize) {
+    out.chunks_exact_mut(dim).zip(x.chunks_exact(dim)).for_each(|(o, xr)| rmsnorm(o, xr, w, eps));
+}
+
 pub struct State {
     pub ctx: usize,
     x: Vec<f32>,
@@ -281,5 +384,48 @@ impl State {
 
     pub fn kv_cache_bytes(&self) -> usize {
         (self.key_cache.len() + self.value_cache.len()) * 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    /// Batched prefill must compute the same logits as feeding tokens one by one.
+    /// Uses the real model if it has been downloaded (see the book's setup chapter); skips otherwise.
+    #[test]
+    fn prefill_matches_token_by_token() {
+        let path = std::path::Path::new("../models/smollm2-360m-instruct-q8_0.gguf");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let model = Model::load(&g).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        // 150 tokens: spans 3 chunks, so chunk boundaries and cross-chunk attention are exercised.
+        let ids = tok.encode(&"Batched prefill must agree with the slow path. ".repeat(15));
+        assert!(ids.len() > 2 * PREFILL_CHUNK, "{} tokens", ids.len());
+
+        let mut a = State::new(&model.cfg, 512);
+        let mut slow = Vec::new();
+        for (pos, &id) in ids.iter().enumerate() {
+            slow = model.forward(&mut a, id, pos).to_vec();
+        }
+        let mut b = State::new(&model.cfg, 512);
+        let fast = model.forward_prefill(&mut b, &ids, 0).to_vec();
+
+        let max_diff = slow.iter().zip(&fast).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(argmax(&slow), argmax(&fast));
+        assert!(max_diff < 1e-2, "max |logit diff| = {max_diff}");
+        // Also check prefill can resume mid-sequence (prefix reuse path).
+        let mut c = State::new(&model.cfg, 512);
+        model.forward_prefill(&mut c, &ids[..100], 0);
+        let resumed = model.forward_prefill(&mut c, &ids[100..], 100).to_vec();
+        let d2 = slow.iter().zip(&resumed).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(d2 < 1e-2, "resumed max |logit diff| = {d2}");
+        eprintln!("prefill vs token-by-token: max |logit diff| = {max_diff:.2e}, resumed = {d2:.2e}");
     }
 }

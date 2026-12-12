@@ -2,6 +2,7 @@
 //!
 //!   engine info     --model m.gguf                 print metadata + tensor table (start here!)
 //!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
+//!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
 //!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070]   serve the TCP protocol for the Go gateway
@@ -73,7 +74,7 @@ fn run() -> Result<()> {
     if args.cmd == "help" || args.cmd == "--help" {
         println!(
             "{}",
-            include_str!("main.rs").lines().take(10).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+            include_str!("main.rs").lines().take(11).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
         );
         return Ok(());
     }
@@ -86,6 +87,9 @@ fn run() -> Result<()> {
     let g = Gguf::open(Path::new(args.req("model")?))?;
     if args.cmd == "info" {
         return info(&g);
+    }
+    if args.cmd == "tensor" {
+        return tensor_row(&g, args.req("name")?, args.num("row", 0)?);
     }
     let tok = Tokenizer::from_gguf(&g)?;
     if args.cmd == "tokenize" {
@@ -157,5 +161,25 @@ fn info(g: &Gguf) -> Result<()> {
         println!("{:32} {:8} {:?}", t.name, ggml_type_name(t.ggml_type), t.dims);
     }
     println!("\n{:.1} M parameters", total as f64 / 1e6);
+    Ok(())
+}
+
+/// Print one row of a tensor as f32, one value per line (used by tests/check_quants.py).
+fn tensor_row(g: &Gguf, name: &str, row: usize) -> Result<()> {
+    let t = g.tensor(name).ok_or_else(|| format!("no tensor {name}"))?;
+    let dtype = gguf::DType::from_ggml(t.ggml_type)?;
+    let cols = t.dims[0] as usize;
+    let rows = t.dims.iter().skip(1).product::<u64>() as usize;
+    if row >= rows.max(1) {
+        return Err(format!("row {row} out of range ({rows} rows)").into());
+    }
+    let rb = dtype.bytes_for(cols)?;
+    let mut out = vec![0f32; cols];
+    ops::dequant_row(dtype, &g.tensor_bytes(t)?[row * rb..(row + 1) * rb], &mut out);
+    let mut s = String::with_capacity(cols * 12);
+    for v in out {
+        s.push_str(&format!("{v:e}\n"));
+    }
+    print!("{s}");
     Ok(())
 }

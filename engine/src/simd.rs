@@ -58,7 +58,7 @@ unsafe fn load(p: *const u8) -> __m256i {
 
 /// Generate AVX2 and AVX2+VNNI versions of each kernel from one body.
 macro_rules! kernels {
-    ($isa:tt, $features:literal, $q8_0:ident, $q4_0:ident, $q4_k:ident) => {
+    ($isa:tt, $features:literal, $q8_0:ident, $q4_0:ident, $q4_k:ident, $q6_k:ident) => {
         // ANCHOR: simd_q8_0
         #[target_feature(enable = $features)]
         pub unsafe fn $q8_0(row: &[u8], x: QRef) -> f32 {
@@ -122,11 +122,58 @@ macro_rules! kernels {
             hsum(acc) - corr
         }
         // ANCHOR_END: simd_q4_k
+
+        // ANCHOR: simd_q6_k
+        #[target_feature(enable = $features)]
+        pub unsafe fn $q6_k(row: &[u8], x: QRef) -> f32 {
+            let nsb = row.len() / 210;
+            assert!(x.qs.len() >= nsb * 256 && x.d.len() >= nsb * 8);
+            let (m4, m2, off) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(3), _mm256_set1_epi8(32));
+            let mut acc = _mm256_setzero_ps();
+            for sb in 0..nsb {
+                let blk = &row[sb * 210..sb * 210 + 210];
+                let d = f16!(le16(&blk[208..]));
+                let scales = &blk[192..208];
+                for n in 0..2 {
+                    let ql0 = load(blk.as_ptr().add(64 * n));
+                    let ql1 = load(blk.as_ptr().add(64 * n + 32));
+                    let qh = load(blk.as_ptr().add(128 + 32 * n));
+                    // Reassemble four vectors of 32 six-bit values (4 low bits from ql, 2 high from qh),
+                    // then subtract 32 so they are signed: exactly q6_k_unpack, 32 lanes at a time.
+                    // (Not a closure: closures don't inherit #[target_feature], so the intrinsics
+                    // inside one may compile as slow out-of-line calls.)
+                    let h0 = _mm256_slli_epi16(_mm256_and_si256(qh, m2), 4);
+                    let h2 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2), m2), 4);
+                    let h4 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 4), m2), 4);
+                    let h6 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 6), m2), 4);
+                    let q = [
+                        _mm256_or_si256(_mm256_and_si256(ql0, m4), h0),
+                        _mm256_or_si256(_mm256_and_si256(ql1, m4), h2),
+                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4), h4),
+                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4), h6),
+                    ];
+                    for (k, qk) in q.into_iter().enumerate() {
+                        let b = sb * 8 + 4 * n + k; // activation block
+                        let g = 8 * n + 2 * k; // first of the two 16-wide scale groups
+                        let p = mul_sum_i8_i8!($isa, _mm256_sub_epi8(qk, off), load(x.qs.as_ptr().add(b * QK) as *const u8));
+                        // i32 lanes 0..4 cover weights 0..16 (scale g), lanes 4..8 weights 16..32 (scale g+1).
+                        let sc = _mm256_set_epi32(
+                            scales[g + 1] as i8 as i32, scales[g + 1] as i8 as i32, scales[g + 1] as i8 as i32, scales[g + 1] as i8 as i32,
+                            scales[g] as i8 as i32, scales[g] as i8 as i32, scales[g] as i8 as i32, scales[g] as i8 as i32,
+                        );
+                        let ps = _mm256_cvtepi32_ps(_mm256_mullo_epi32(p, sc));
+                        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * *x.d.get_unchecked(b)), ps, acc);
+                    }
+                }
+            }
+            hsum(acc)
+        }
+        // ANCHOR_END: simd_q6_k
     };
 }
 
-kernels!(avx2, "avx2,fma,f16c", dot_q8_0_avx2, dot_q4_0_avx2, dot_q4_k_avx2);
-kernels!(vnni, "avx2,fma,f16c,avxvnni", dot_q8_0_vnni, dot_q4_0_vnni, dot_q4_k_vnni);
+kernels!(avx2, "avx2,fma,f16c", dot_q8_0_avx2, dot_q4_0_avx2, dot_q4_k_avx2, dot_q6_k_avx2);
+kernels!(vnni, "avx2,fma,f16c,avxvnni", dot_q8_0_vnni, dot_q4_0_vnni, dot_q4_k_vnni, dot_q6_k_vnni);
 
 #[cfg(test)]
 mod tests {
@@ -163,10 +210,11 @@ mod tests {
         let mut xq = QVec::default();
         xq.quantize(&x);
         let xr = xq.slice(0, 1024);
-        let cases: [(&str, Vec<u8>, fn(&[u8], QRef) -> f32, [unsafe fn(&[u8], QRef) -> f32; 2]); 3] = [
+        let cases: [(&str, Vec<u8>, fn(&[u8], QRef) -> f32, [unsafe fn(&[u8], QRef) -> f32; 2]); 4] = [
             ("q8_0", row(34, 32, &[0], 1), quant::dot_q8_0, [dot_q8_0_avx2, dot_q8_0_vnni]),
             ("q4_0", row(18, 32, &[0], 2), quant::dot_q4_0, [dot_q4_0_avx2, dot_q4_0_vnni]),
             ("q4_k", row(144, 4, &[0, 2], 3), quant::dot_q4_k, [dot_q4_k_avx2, dot_q4_k_vnni]),
+            ("q6_k", row(210, 4, &[208], 4), quant::dot_q6_k, [dot_q6_k_avx2, dot_q6_k_vnni]),
         ];
         let vnni = is_x86_feature_detected!("avxvnni");
         for (name, r, scalar, simd) in cases {

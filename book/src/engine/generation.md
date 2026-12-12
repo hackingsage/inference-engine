@@ -17,6 +17,10 @@ Let's trace a real request through it.
 
 ## Phase 1: prefill
 
+The listing above calls `model.forward_prefill`, the fast batched version from Part II. To
+understand *what* prefill does, start with the simple version it replaced, which is still a perfectly
+correct way to do it:
+
 ```rust,ignore
 for (pos, &id) in prompt_ids.iter().enumerate().skip(reuse) {
     let logits = model.forward(state, id, pos);
@@ -40,8 +44,9 @@ Only the last position predicts something new.
 Process them **together**: load each weight once and apply it to all 21 token vectors. The
 matrix-*vector* products become one matrix-*matrix* product, the weights get reused 21 times per
 load, and we switch from bandwidth-bound to compute-bound. That's **batched prefill**, one of the
-biggest wins in Part II. For now, notice the symptom in the engine's log: prefill costs about the
-same *per token* as decode (≈ 65 ms), which is a clear sign it isn't batched.
+biggest wins in Part II, and it's what `forward_prefill` does. With the simple loop, the symptom is
+easy to spot in the engine's log: prefill costs about the same *per token* as decode, a sure sign
+it isn't batched.
 
 ## Phase 2: decode
 

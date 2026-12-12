@@ -112,6 +112,14 @@ coreference, another "what was the previous token". Their 64-wide outputs are co
 {{#include ../../../engine/src/model.rs:forward}}
 ```
 
+> [!TIP]
+> **Two kinds of lines to skip for now**
+>
+> You'll see `s.xq.quantize(...)` before the matmuls, and `matmul_fused(...)` running several matmuls
+> at once. Both are speed optimizations from Part II ([SIMD](../perf/simd.md) and
+> [Threads](../perf/threads.md)). For understanding the transformer, read `matmul_fused` as "these
+> matmuls, one after another", and ignore the quantize lines entirely.
+
 Walk through the attention block with me:
 
 1. `rmsnorm` the notepad, then three matmuls produce `q` (960 = 15 heads × 64) and `k`, `v` (320

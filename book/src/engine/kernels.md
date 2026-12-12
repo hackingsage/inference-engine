@@ -154,6 +154,9 @@ and multiplying it by a vector is one dot product per row:
 {{#include ../../../engine/src/ops.rs:matmul}}
 ```
 
+(The `match kernels()...` part chooses between this chapter's float `dot_row` and the faster
+integer kernels from Part II. Here, focus on the `None` arm: one `dot_row` per output row.)
+
 `par_iter_mut()` comes from **rayon**. It splits the output rows across a pool of worker threads
 using *work stealing*: idle threads take work from busy ones, so the load balances itself. Each
 thread writes only its own `out[i]`, so there's no data race, and the borrow checker *proves* that:

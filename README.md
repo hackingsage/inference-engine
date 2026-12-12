@@ -24,12 +24,13 @@ mdbook serve book --open
 | | |
 |---|---|
 | Machine | Intel Core Ultra 9 185H (6P + 8E + 2LP cores, 22 threads), 32 GB RAM, Intel Arc iGPU, Windows 11 |
-| Model | SmolLM2-360M-Instruct, Q8_0 GGUF (386 MB) |
-| Decode speed | ~16 tok/s at 22 threads (10 tok/s at 4). Scales with threads → **compute-bound** (book, Part II) |
-| Prefill | ~65 ms/token (token-at-a-time; batched prefill: book, Part II) |
-| Tokenizer | Matches Hugging Face `tokenizers` token-for-token on 11/11 tricky inputs |
+| Models | SmolLM2-360M-Instruct Q8_0 (386 MB), SmolLM2-1.7B-Instruct Q4_K_M (1.06 GB) |
+| Kernels | int8 activations; AVX2 and AVX-VNNI kernels for Q8_0, Q4_0, Q4_K, Q6_K (runtime-detected) |
+| 360M decode / prefill | ~76 tok/s / ~181 tok/s at 16 threads (Part I baseline: ~25 / ~23) |
+| 1.7B decode / prefill | ~34 tok/s (49% of the 70 tok/s memory roofline) / ~72 tok/s |
+| Correctness | tokenizer matches HF 11/11; Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming), `/v1/models`, `/healthz`, `/metrics` |
-| Agent | Tool loop works; prefix caching reuses ~90% of the KV cache per step. **The 360M model is too weak to be a reliable agent**: it calls the tool correctly, then garbles the final answer. A bigger model comes in Part II. |
+| Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
 ## Quick start
 

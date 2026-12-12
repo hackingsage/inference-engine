@@ -130,18 +130,12 @@ pub fn generate(
     let mut sampler = Sampler::new(params);
     let mut utf8 = Utf8Stream::default();
 
-    // Prefill: feed prompt tokens one at a time. (Batched prefill = matrix-matrix multiply = much
-    // faster; it's a journey milestone.)
+    // Prefill: all new prompt tokens in batched chunks (Part II). The token-at-a-time version
+    // this replaced was `for pos in reuse..len { model.forward(state, prompt_ids[pos], pos) }`.
     let t0 = Instant::now();
-    let mut next = 0;
-    for (pos, &id) in prompt_ids.iter().enumerate().skip(reuse) {
-        let logits = model.forward(state, id, pos);
-        if pos == prompt_ids.len() - 1 {
-            next = sampler.sample(logits);
-        }
-        // After the sample: `logits` borrows `state` mutably until its last use (try moving this up).
-        state.tokens.push(id);
-    }
+    let logits = model.forward_prefill(state, &prompt_ids[reuse..], reuse);
+    let mut next = sampler.sample(logits);
+    state.tokens.extend_from_slice(&prompt_ids[reuse..]);
     stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();

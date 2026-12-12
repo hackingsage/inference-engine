@@ -235,19 +235,19 @@ pub fn kernels() -> &'static Kernels {
                 "avx2" if avx2 => {
                     return Kernels {
                         name: "avx2",
-                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), quant::dot_q6_k]),
+                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                     };
                 }
                 "" | "vnni" if vnni => {
                     return Kernels {
                         name: "avx-vnni",
-                        quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), quant::dot_q6_k]),
+                        quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), checked!(simd::dot_q6_k_vnni)]),
                     };
                 }
                 "" if avx2 => {
                     return Kernels {
                         name: "avx2",
-                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), quant::dot_q6_k]),
+                        quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                     };
                 }
                 "" => {}
@@ -280,6 +280,62 @@ pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec) {
     }
 }
 // ANCHOR_END: matmul
+
+// ANCHOR: matmul_fused
+/// Several matmuls that share one input (Q/K/V, or gate/up), run as ONE parallel region.
+/// Each parallel region costs a fork-join: waking threads and waiting for the slowest one. At
+/// decode time a region's real work is only ~20 us, so that overhead is a big share. Fusing 7
+/// regions per layer into 4 removes it where it's cheapest to remove.
+pub fn matmul_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
+    let k = kernels();
+    for (out, w) in jobs.iter() {
+        assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
+        assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+    }
+    let xr = xq.slice(0, x.len());
+    jobs.par_iter_mut()
+        .flat_map(|(out, w)| {
+            let w: &Weight = w;
+            let dot_q = k.for_dtype(w.dtype);
+            out.par_iter_mut().with_min_len(16).enumerate().map(move |(i, o)| (w, dot_q, i, o))
+        })
+        .for_each(|(w, dot_q, i, o)| {
+            *o = match dot_q {
+                Some(f) => f(w.row(i), xr),
+                None => dot_row(w.dtype, w.row(i), x),
+            }
+        });
+}
+// ANCHOR_END: matmul_fused
+
+// ANCHOR: matmul_batch
+/// OUT = X @ W^T for a batch of n token vectors (X is n x cols, OUT is n x rows, token-major).
+/// The loop order is the whole point: for each weight row (loaded from RAM once, then sitting in
+/// L1 cache) we compute its dot product with *all n tokens*. One weight byte now feeds 2n FLOPs
+/// instead of 2, which turns prefill from memory-bound into compute-bound.
+pub fn matmul_batch(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec, n: usize) {
+    assert_eq!(x.len(), n * w.cols, "matmul_batch: input is not n x cols");
+    assert_eq!(out.len(), n * w.rows, "matmul_batch: output is not n x rows");
+    let dot_q = kernels().for_dtype(w.dtype);
+    // Compute into a row-major (rows x n) buffer so each task owns one contiguous output chunk...
+    let mut t = vec![0f32; w.rows * n];
+    t.par_chunks_mut(n).enumerate().for_each(|(i, outs)| {
+        let row = w.row(i);
+        for (tok, o) in outs.iter_mut().enumerate() {
+            *o = match dot_q {
+                Some(f) => f(row, xq.slice(tok * w.cols, w.cols)),
+                None => dot_row(w.dtype, row, &x[tok * w.cols..(tok + 1) * w.cols]),
+            };
+        }
+    });
+    // ...then transpose to token-major. (rows x n floats: tiny next to the matmul itself.)
+    out.par_chunks_mut(w.rows).enumerate().for_each(|(tok, o)| {
+        for (i, v) in o.iter_mut().enumerate() {
+            *v = t[i * n + tok];
+        }
+    });
+}
+// ANCHOR_END: matmul_batch
 
 /// RMSNorm (Zhang & Sennrich, 2019): x * w / sqrt(mean(x^2) + eps). LayerNorm without the mean.
 // ANCHOR: rmsnorm
