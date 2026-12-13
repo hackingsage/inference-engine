@@ -2,7 +2,7 @@
 // ANCHOR: rope
 // RoPE on q (in place) and k, then K and V into this layer's cache at row `pos`. One invocation
 // per (even, odd) pair: pairs 0..q_dim/2 are q's, the next kv_dim/2 are k's. The CPU writes the
-// angles' cos and sin for this position into `cs` before every submit (see GpuModel::step).
+// angles' cos and sin for this position into `cs` before every submit (see GpuModel::forward).
 layout(local_size_x = 64) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Pos { uint pos; };

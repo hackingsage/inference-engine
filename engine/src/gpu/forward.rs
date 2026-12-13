@@ -137,7 +137,7 @@ pub struct GpuModel<'g, 'a> {
     gpu: &'g Gpu,
     pub cfg: Config,
     pub ctx: usize,
-    /// The embedding table stays in the mmap: the CPU dequantizes one row per token (see `step`).
+    /// The embedding table stays in the mmap: the CPU dequantizes one row per token (see `forward`).
     embd: Weight<'a>,
     rope_inv_freq: Vec<f32>,
     cmd: vk::CommandBuffer,
@@ -188,8 +188,8 @@ impl<'g, 'a> GpuModel<'g, 'a> {
 
         let mut weight_bytes = 0;
         let mut steps: Vec<Step> = Vec::new();
-        // Small closures can't both borrow `bufs` mutably and be called in a loop with `steps`, so
-        // these two helpers take everything they touch as arguments.
+        // `vector` and `matvec` take `bufs` as an argument instead of capturing it: a closure that
+        // held `&mut bufs` would block every other use of `bufs` (like the K/V cache pushes below).
         fn vector<'g>(gpu: &'g Gpu, bufs: &mut Vec<Buffer<'g>>, v: &[f32]) -> Result<usize> {
             let mut b = gpu.buffer(v.len() * 4)?;
             b.write_f32(v);
