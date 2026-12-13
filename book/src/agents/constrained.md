@@ -170,7 +170,46 @@ python -m agent.evals --url http://127.0.0.1:8080/v1 --repeat 3 --constrained
 
 ## Results
 
-**[TODO: eval results, text vs constrained, both models.]**
+The full eval suite, `--repeat 3`, text-JSON mode with and without `--constrained`, on both models
+(same engine and gateway, run back to back):
+
+| Model | Text mode | Constrained |
+|---|---|---|
+| SmolLM2-360M | 6/60 | 6/60 |
+| SmolLM2-1.7B | 29/60 | 29/60 |
+
+Not one task changed, on either model. Before concluding that the constraint does nothing, look at what
+the traces say about the *replies*:
+
+| Model, mode | Replies | Not a pure JSON object | Unusable as an action |
+|---|---|---|---|
+| 360M, text | 275 | 103 | 105 |
+| 360M, constrained | 247 | 23 | 62 |
+| 1.7B, text | 167 | 17 | 3 |
+| 1.7B, constrained | 171 | **0** | **0** |
+
+The constraint did exactly what it promises. On the 1.7B model **every** reply became one clean JSON
+object, where text mode produced 17 malformed ones like
+`{"tool": ...}\n\nObservation: 18.0`, with a hallucinated observation tacked on. On the 360M model,
+malformed replies dropped from 103 to 23, and all 23 are outputs cut off by `max_tokens` while the model
+rambled inside a number (`"expression": "3.141592653599999999999…`).
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> Format errors went to zero on the 1.7B, but the score didn't move at all. Why?
+
+Because format was no longer what failed. The [Evals and Tracing](evals-tracing.md) chapter's fix (keep
+only the parsed action in the history) had already neutralised the junk the 1.7B model appended, so its
+remaining failures are about *reasoning*: reading the wrong file, the precedence error in
+`12 + 18 + 27 / 3`, inventing a review instead of reading it. The 360M model shows the other half of
+"form, not content": 39 of its constrained replies were valid JSON with the wrong keys (neither `tool`
+nor `answer`), which a grammar that allows *any* object can't prevent.
+
+This is a typical result, and a useful one. Constrained decoding removes a whole class of failures
+**for free** (about 1 ms per step, no prompt engineering), and it's essential when a program must parse
+the output. But it can't make a model smarter. To move this score, you'd constrain the *keys* too (exercise
+3), and beyond that you need a better model, better tools, or better task decomposition.
 
 > [!NOTE]
 > **What could be different**
