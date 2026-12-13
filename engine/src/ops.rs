@@ -319,7 +319,8 @@ pub fn matmul_batch(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec, n: usize)
     let dot_q = kernels().for_dtype(w.dtype);
     // Compute into a row-major (rows x n) buffer so each task owns one contiguous output chunk...
     let mut t = vec![0f32; w.rows * n];
-    t.par_chunks_mut(n).enumerate().for_each(|(i, outs)| {
+    // At least ~16 dot products per task: with n = 1 (pure decode) a task per row costs more than its work.
+    t.par_chunks_mut(n).with_min_len((16 / n).max(1)).enumerate().for_each(|(i, outs)| {
         let row = w.row(i);
         for (tok, o) in outs.iter_mut().enumerate() {
             *o = match dot_q {

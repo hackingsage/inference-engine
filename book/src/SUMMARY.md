@@ -27,11 +27,11 @@
 
 # Part III: Serving (Go)
 
-- [The Engine Protocol]()
+- [The Engine Protocol](serving/protocol.md)
 - [An OpenAI-Compatible Gateway]()
 - [Streaming, Stop Strings and Cancellation]()
-- [Continuous Batching]()
-- [A Paged KV Cache]()
+- [Continuous Batching](serving/continuous-batching.md)
+- [A Paged KV Cache](serving/paged-kv.md)
 - [Load Testing and Latency Percentiles](serving/load-testing.md)
 
 # Part IV: Agents (Python)

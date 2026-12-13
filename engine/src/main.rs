@@ -5,11 +5,12 @@
 //!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
 //!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
-//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070]   serve the TCP protocol for the Go gateway
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
 //! Common options: --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
+mod batch;
 mod bench;
 mod generate;
 mod kv;
@@ -19,6 +20,7 @@ mod gpu;
 mod model;
 mod ops;
 mod quant;
+mod scheduler;
 mod server;
 #[cfg(target_arch = "x86_64")]
 mod simd;
@@ -111,7 +113,9 @@ fn run() -> Result<()> {
     }
 
     let model = Model::load(&g)?;
-    let mut state = State::new(&model.cfg, args.num("ctx", 2048)?);
+    // serve uses the paged KV pool instead, so don't allocate a single-sequence cache for it.
+    let ctx = if args.cmd == "serve" { 1 } else { args.num("ctx", 2048)? };
+    let mut state = State::new(&model.cfg, ctx);
     eprintln!(
         "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads | {} kernels",
         model.cfg.n_layers,
@@ -147,7 +151,17 @@ fn run() -> Result<()> {
             Ok(())
         }
         "bench" => bench::run(&model, &tok, &mut state, args.num("max-tokens", 64)?),
-        "serve" => server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut state),
+        "serve" => {
+            let kv_dim = model.cfg.n_kv_heads * model.cfg.head_dim;
+            let per_block = 2 * model.cfg.n_layers * kv::BLOCK * kv_dim * 4; // K + V, f32
+            let n_blocks = (args.num("kv-mb", 2048usize)? << 20) / per_block;
+            let mut kv = kv::PagedKv::new(n_blocks, model.cfg.n_layers, kv_dim);
+            let cfg = scheduler::Config {
+                max_seqs: args.num("max-seqs", 8)?,
+                max_batch_tokens: args.num("batch-tokens", 256)?,
+            };
+            server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg)
+        }
         other => Err(format!("unknown command '{other}' (try: engine help)").into()),
     }
 }

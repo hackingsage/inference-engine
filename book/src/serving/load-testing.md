@@ -353,7 +353,7 @@ the excess load is refused quickly instead of waiting forever.
 
 The lesson these two runs teach is the motivation for the next chapters: **more concurrency doesn't
 make one-at-a-time serving faster, only slower to start.** The fix is to serve many requests in
-*the same* forward pass: continuous batching, next in Part III.
+*the same* forward pass: [continuous batching](continuous-batching.md).
 
 ## Metrics on the server side
 

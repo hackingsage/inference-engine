@@ -7,18 +7,22 @@
 //!   <- {"done": true, "finish_reason": "stop", "prompt_tokens": 12, ...}\n
 //!   (or {"error": "..."}\n)
 //!
-//! One request per connection, one connection at a time: the engine has one KV cache, so requests
-//! are serialized. The gateway queues in front of it. (Continuous batching is a journey milestone.)
+//! One request per connection, many connections at once: each connection gets a thread that parses,
+//! tokenizes and streams, while ONE scheduler thread owns the model and the KV cache and batches
+//! every active request into each forward pass (scheduler.rs). See the book, Part III.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Sender};
 
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::generate::{GenParams, generate};
+use crate::generate::GenParams;
 use crate::gguf::Result;
-use crate::model::{Model, State};
+use crate::kv::PagedKv;
+use crate::model::Model;
+use crate::scheduler::{self, Event};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Deserialize)]
@@ -45,25 +49,40 @@ fn default_top_p() -> f32 {
 
 const MAX_REQUEST_BYTES: u64 = 4 << 20;
 
-pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, state: &mut State) -> Result<()> {
+// ANCHOR: serve
+pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: &scheduler::Config) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("engine listening on {addr} (one request at a time)");
-    for conn in listener.incoming() {
-        let conn = match conn {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("accept: {e}");
-                continue;
+    eprintln!(
+        "engine listening on {addr} | up to {} sequences per batch, {} tokens per step | KV pool {} tokens ({:.0} MiB)",
+        cfg.max_seqs,
+        cfg.max_batch_tokens,
+        kv.n_blocks * crate::kv::BLOCK,
+        kv.bytes() as f64 / (1 << 20) as f64
+    );
+    let (tx, rx) = mpsc::channel();
+    // Scoped threads may borrow `model` and `tok` from this stack frame: the scope guarantees they
+    // finish before serve() returns, so no Arc or 'static lifetimes are needed.
+    std::thread::scope(|scope| {
+        scope.spawn(move || scheduler::run(model, tok, kv, rx, cfg));
+        for conn in listener.incoming() {
+            match conn {
+                Ok(c) => {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        if let Err(e) = handle(c, tok, model.cfg.max_ctx, tx) {
+                            eprintln!("request failed: {e}");
+                        }
+                    });
+                }
+                Err(e) => eprintln!("accept: {e}"),
             }
-        };
-        if let Err(e) = handle(conn, model, tok, state) {
-            eprintln!("request failed: {e}");
         }
-    }
+    });
     Ok(())
 }
+// ANCHOR_END: serve
 
-fn handle(conn: TcpStream, model: &Model, tok: &Tokenizer, state: &mut State) -> Result<()> {
+fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<scheduler::Request>) -> Result<()> {
     conn.set_nodelay(true)?; // send each token immediately instead of batching small packets (Nagle)
     let mut writer = conn.try_clone()?;
     let mut line = String::new();
@@ -75,41 +94,39 @@ fn handle(conn: TcpStream, model: &Model, tok: &Tokenizer, state: &mut State) ->
         Err(e) => return send(&mut writer, &json!({"error": format!("bad request: {e}")})),
     };
     let params = GenParams {
-        max_tokens: req.max_tokens.clamp(1, state.ctx),
+        max_tokens: req.max_tokens.clamp(1, max_ctx),
         temperature: req.temperature.clamp(0.0, 5.0),
         top_p: req.top_p.clamp(0.0, 1.0),
         seed: req.seed.unwrap_or_else(|| std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.as_nanos() as u64)),
     };
+    let (events, rx) = mpsc::channel();
+    // Tokenizing here, on the connection's thread, keeps that work off the scheduler's critical path.
+    sched.send(scheduler::Request { prompt: tok.encode(&req.prompt), params, events })?;
+    drop(sched);
 
-    // A failed write means the client went away: returning false stops generation early.
-    let result =
-        generate(model, tok, state, &req.prompt, &params, |text| send(&mut writer, &json!({"token": text})).is_ok());
-    match result {
-        Ok(s) => {
-            eprintln!(
-                "prompt {} (cached {}) | prefill {:.0} ms | {} tokens at {:.1} tok/s | {}",
-                s.prompt_tokens,
-                s.cached_tokens,
-                s.prefill_ms,
-                s.completion_tokens,
-                s.decode_tok_per_s(),
-                s.finish_reason
-            );
-            send(
-                &mut writer,
-                &json!({
-                    "done": true,
-                    "finish_reason": s.finish_reason,
-                    "prompt_tokens": s.prompt_tokens,
-                    "cached_tokens": s.cached_tokens,
-                    "completion_tokens": s.completion_tokens,
-                    "prefill_ms": s.prefill_ms,
-                    "decode_tok_per_s": s.decode_tok_per_s(),
-                }),
-            )
+    for ev in rx {
+        match ev {
+            // A failed write means the client left: returning drops `rx`, the scheduler's next send
+            // fails, and it cancels the sequence and frees its KV blocks.
+            Event::Text(t) => send(&mut writer, &json!({"token": t}))?,
+            Event::Error(e) => return send(&mut writer, &json!({"error": e})),
+            Event::Done(s) => {
+                return send(
+                    &mut writer,
+                    &json!({
+                        "done": true,
+                        "finish_reason": s.finish_reason,
+                        "prompt_tokens": s.prompt_tokens,
+                        "cached_tokens": s.cached_tokens,
+                        "completion_tokens": s.completion_tokens,
+                        "prefill_ms": s.prefill_ms,
+                        "decode_tok_per_s": s.decode_tok_per_s(),
+                    }),
+                );
+            }
         }
-        Err(e) => send(&mut writer, &json!({"error": e.to_string()})),
     }
+    send(&mut writer, &json!({"error": "engine stopped"}))
 }
 
 fn send(w: &mut TcpStream, v: &serde_json::Value) -> Result<()> {

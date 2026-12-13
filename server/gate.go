@@ -8,6 +8,7 @@ import (
 
 var errQueueFull = errors.New("server busy: request queue is full")
 
+// ANCHOR: gate
 // Gate admits `slots` requests at once and lets at most `maxQueue` wait. Bounding the queue is
 // "load shedding": past some depth, waiting only grows latency for everyone, so we fail fast with 429.
 type Gate struct {
@@ -35,5 +36,7 @@ func (g *Gate) Acquire(ctx context.Context) (func(), error) {
 		return nil, ctx.Err()
 	}
 }
+
+// ANCHOR_END: gate
 
 func (g *Gate) Waiting() int64 { return g.waiting.Load() }

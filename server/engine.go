@@ -34,6 +34,7 @@ type EngineClient struct {
 	Addr string
 }
 
+// ANCHOR: generate
 // Generate streams tokens to onToken. Return false from onToken to stop early: we close the
 // connection, the engine's next write fails, and it stops generating.
 // The final event (with token counts) is returned. Cancelling ctx (client hung up) also closes it.
@@ -72,3 +73,5 @@ func (c *EngineClient) Generate(ctx context.Context, req EngineRequest, onToken 
 	}
 	return EngineEvent{}, errors.New("engine closed the connection mid-stream")
 }
+
+// ANCHOR_END: generate

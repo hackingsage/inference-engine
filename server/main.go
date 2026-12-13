@@ -23,6 +23,7 @@ func main() {
 	engineAddr := flag.String("engine", "127.0.0.1:7070", "Rust engine TCP address")
 	tmplName := flag.String("template", "chatml", "chat template: chatml | llama3")
 	model := flag.String("model", "local", "model name reported by /v1/models")
+	slots := flag.Int("slots", 8, "requests sent to the engine at once (match the engine's --max-seqs)")
 	maxQueue := flag.Int("max-queue", 16, "requests allowed to wait for the engine before returning 429")
 	maxTokens := flag.Int("max-tokens", 1024, "upper bound (and default) for max_tokens")
 	flag.Parse()
@@ -34,7 +35,7 @@ func main() {
 	}
 	s := &Server{
 		engine:   &EngineClient{Addr: *engineAddr},
-		gate:     NewGate(1, *maxQueue), // 1 slot: the engine has a single KV cache
+		gate:     NewGate(*slots, *maxQueue), // the engine batches up to --max-seqs requests per step
 		tmpl:     tmpl,
 		model:    *model,
 		maxToken: *maxTokens,
