@@ -715,8 +715,8 @@ mod tests {
             let model = Model::load(&g).unwrap();
             let tok = Tokenizer::from_gguf(&g).unwrap();
             let mut gm = GpuModel::new(&gpu, &model, 256).unwrap();
-            let ids = tok.encode("The capital of France is");
-            let run = run_gpu(&mut gm, &tok, &ids, 20 - ids.len(), true, |_| {}).unwrap();
+            let ids = tok.encode("Once upon a time, a small robot"); // no early end-of-text on either model
+            let run = run_gpu(&mut gm, &tok, &ids, 22 - ids.len(), true, |_| {}).unwrap();
             let (ck, _) = check_against_cpu(&model, 256, &run, false);
             eprintln!("{file}: {ck:?}");
             // The CPU rounds activations to int8 before every mat-vec; the GPU keeps them f32 (see
