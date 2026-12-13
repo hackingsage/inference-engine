@@ -40,7 +40,7 @@ which costs about the same as one decode step because it's still one read of the
 guess the target agrees with is a free token.
 
 You already have the pieces: two models from the same SmolLM2 family (check first that their
-vocabularies match; engine info prints both), and batched prefill that
+vocabularies match: the engine prints `vocab` when it loads a model), and batched prefill that
 processes many tokens per weight read. What's missing: `forward_prefill` returns the logits of the
 *last* position only, and verification needs them for every drafted position. Then the rule is: accept
 drafted tokens while they match the target's greedy choice, take the target's token at the first

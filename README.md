@@ -78,6 +78,15 @@ python engine/tests/check_tokenizer.py models/smollm2-360m-instruct-q8_0.gguf mo
 python engine/tests/check_quants.py models/smollm2-1.7b-instruct-q4_k_m.gguf   # dequant vs llama.cpp's gguf-py
 ```
 
+## CI
+
+[![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
+
+`.github/workflows/ci.yml` runs the commands above (minus the two model-dependent scripts) on every push: Rust on Ubuntu and
+Windows (plus `--features vulkan`), Go with `-race`, Python 3.11 and 3.13, and the book (`python book/check_links.py`,
+`mdbook build book`). There are no models on CI runners, so tests that need one print `skipping` and pass.
+`.github/workflows/pages.yml` publishes the book to GitHub Pages on every push to `main`. See the book's "CI and Publishing".
+
 ## Repo map
 
 | Path | What | Read first |

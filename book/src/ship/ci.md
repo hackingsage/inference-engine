@@ -130,9 +130,10 @@ start a project from scratch, enable `rustfmt` from day one and avoid the questi
 
 ## Checking the book
 
-`mdbook build` fails if an included *file* is missing, but a missing *anchor* just renders as an
-empty code block, and links between pages aren't checked at all. Rename an anchor in `ops.rs` and
-the build still succeeds; the reader gets a chapter with a hole in it. So the book job first runs a
+`mdbook build` is forgiving in exactly the wrong way. A missing included *file* logs an `ERROR`
+line, yet the build still exits with status 0, so CI stays green. A missing *anchor* is worse: no
+message at all, just an empty code block. And links between pages aren't checked. Rename an anchor
+in `ops.rs` and the build succeeds; the reader gets a chapter with a hole in it. So the book job first runs a
 small checker:
 
 ```python
