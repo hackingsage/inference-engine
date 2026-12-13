@@ -24,6 +24,7 @@ type chatTemplate struct {
 	render  func([]Message) string
 }
 
+// ANCHOR: chatml
 var templates = map[string]chatTemplate{
 	// ChatML: SmolLM2, Qwen, many others.
 	"chatml": {
@@ -54,6 +55,9 @@ var templates = map[string]chatTemplate{
 	},
 }
 
+// ANCHOR_END: chatml
+
+// ANCHOR: apply
 // applyTemplate renders messages. It rejects content containing the template's special markers:
 // the engine turns marker text into real special tokens, so a user could otherwise forge a
 // "system" turn ("special token injection", the chat-model cousin of SQL injection).
@@ -73,6 +77,9 @@ func applyTemplate(t chatTemplate, msgs []Message) (string, error) {
 	return t.render(msgs), nil
 }
 
+// ANCHOR_END: apply
+
+// ANCHOR: stop_filter
 // stopFilter holds back just enough streamed text to detect a stop string split across tokens
 // ("<|im" + "_end|>"), so the client never sees a partial stop string.
 type stopFilter struct {
@@ -121,3 +128,5 @@ func (f *stopFilter) Flush() string {
 	f.buf = ""
 	return out
 }
+
+// ANCHOR_END: stop_filter

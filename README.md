@@ -29,7 +29,8 @@ mdbook serve book --open
 | 360M decode / prefill | ~76 tok/s / ~181 tok/s at 16 threads (Part I baseline: ~25 / ~23) |
 | 1.7B decode / prefill | ~34 tok/s (49% of the 70 tok/s memory roofline) / ~72 tok/s |
 | Correctness | tokenizer matches HF 11/11; Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
-| Gateway | OpenAI `/v1/chat/completions` (blocking + streaming), `/v1/models`, `/healthz`, `/metrics` |
+| Serving | Continuous batching over a paged KV cache with prefix sharing (`engine serve --max-seqs 8`); at 8 clients, median time to first token 11.5 s -> 3.0 s vs one-at-a-time |
+| Gateway | OpenAI `/v1/chat/completions` (blocking + streaming, native tool calls), `/v1/models`, `/healthz`, `/metrics` with latency histograms |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
 ## Quick start

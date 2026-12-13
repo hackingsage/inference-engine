@@ -28,8 +28,8 @@
 # Part III: Serving (Go)
 
 - [The Engine Protocol](serving/protocol.md)
-- [An OpenAI-Compatible Gateway]()
-- [Streaming, Stop Strings and Cancellation]()
+- [An OpenAI-Compatible Gateway](serving/gateway.md)
+- [Streaming, Stop Strings and Cancellation](serving/streaming.md)
 - [Continuous Batching](serving/continuous-batching.md)
 - [A Paged KV Cache](serving/paged-kv.md)
 - [Load Testing and Latency Percentiles](serving/load-testing.md)

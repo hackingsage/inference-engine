@@ -104,6 +104,7 @@ func or[T any](p *T, def T) T {
 	return def
 }
 
+// ANCHOR: handle_chat
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	arrived := time.Now()
 	s.requests.Add(1)
@@ -133,7 +134,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for the engine (it runs one sequence at a time). Full queue -> 429 so clients back off.
+	// Wait for a slot (the engine batches at most -slots requests). Full queue -> 429 so clients back off.
 	release, err := s.gate.Acquire(r.Context())
 	s.queueWait.Observe(time.Since(arrived)) // includes rejections: a 429 waited ~0 s
 	if err != nil {
@@ -169,6 +170,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ANCHOR_END: handle_chat
+
+// ANCHOR: run
 // run drives one generation and reports each safe-to-send text piece to emit.
 // arrived is when the HTTP request came in, so TTFT includes queueing, as the client feels it.
 func (s *Server) run(ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, emit func(string)) (string, Usage, error) {
@@ -209,6 +213,8 @@ func (s *Server) run(ctx context.Context, arrived time.Time, ereq EngineRequest,
 	return reason, Usage{final.PromptTokens, completion, final.PromptTokens + completion}, nil
 }
 
+// ANCHOR_END: run
+
 func (s *Server) blockingChat(w http.ResponseWriter, ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
 	var text []byte
 	reason, usage, err := s.run(ctx, arrived, ereq, f, func(p string) { text = append(text, p...) })
@@ -223,6 +229,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, ctx context.Context, arrive
 	json.NewEncoder(w).Encode(resp)
 }
 
+// ANCHOR: stream
 // streamChat speaks Server-Sent Events: "data: <json>\n\n" per chunk, then "data: [DONE]\n\n".
 // SSE is plain HTTP/1.1 chunked output that browsers and SDKs already understand, simpler than WebSockets.
 func (s *Server) streamChat(w http.ResponseWriter, ctx context.Context, arrived time.Time, ereq EngineRequest, f *stopFilter, resp ChatResponse) {
@@ -248,6 +255,8 @@ func (s *Server) streamChat(w http.ResponseWriter, ctx context.Context, arrived 
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	rc.Flush()
 }
+
+// ANCHOR_END: stream
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
