@@ -1,5 +1,6 @@
 """Run from the repo root:  python -m unittest discover -s agent/tests -t ."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +39,10 @@ class ToolTests(unittest.TestCase):
             (Path(d) / "notes.txt").write_text("hello")
             tools = default_tools(d)
             self.assertEqual(call_tool(tools, "read_file", {"path": "notes.txt"}), "hello")
-            for bad in ["../secret", str(Path(d).parent / "x"), "C:/Windows/win.ini", "/etc/passwd"]:
+            bad_paths = ["../secret", str(Path(d).parent / "x"), "/etc/passwd"]
+            if os.name == "nt":  # on Linux/macOS "C:/..." is a legal *relative* name, not an escape
+                bad_paths.append("C:/Windows/win.ini")
+            for bad in bad_paths:
                 self.assertIn("outside the workspace", call_tool(tools, "read_file", {"path": bad}))
 
     def test_tool_errors_become_text(self):
