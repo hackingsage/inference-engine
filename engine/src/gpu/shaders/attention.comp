@@ -1,0 +1,77 @@
+#version 450
+// Attention for one new token: one workgroup per query head, over cached positions 0..=pos.
+// Positions are processed in tiles of 64 with an "online" softmax, so the scores never need more
+// than 64 floats of shared memory, however long the context is.
+
+// ANCHOR: attn_decl
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Pos { uint pos; };
+layout(std430, set = 0, binding = 1) readonly buffer Q { float q[]; };
+layout(std430, set = 0, binding = 2) readonly buffer KC { float kc[]; };   // [ctx][kv_dim]
+layout(std430, set = 0, binding = 3) readonly buffer VC { float vc[]; };
+layout(std430, set = 0, binding = 4) buffer O { float o[]; };              // [n_heads][head_dim]
+
+// kv_mul = query heads per KV head (GQA). head_dim must be a multiple of 64, at most 256.
+layout(push_constant) uniform Params { uint kv_mul; uint head_dim; uint kv_dim; float scale; } p;
+
+shared float qh[256];   // this head's query vector
+shared float s[64];     // one tile of scores
+// ANCHOR_END: attn_decl
+
+// ANCHOR: attn_main
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint kv_off = (h / p.kv_mul) * p.head_dim;   // the KV head this query head reads (GQA)
+    uint n = pos + 1u;                           // positions to attend over, the new one included
+
+    for (uint d = tid; d < p.head_dim; d += 64u) { qh[d] = q[h * p.head_dim + d]; }
+    barrier();
+
+    // Running state of the online softmax. Invocation tid owns output dims tid, tid+64, ...
+    float m = -1e30;          // max score so far
+    float l = 0.0;            // sum of exp(score - m) so far
+    vec4 acc = vec4(0.0);     // sum of exp(score - m) * v, for up to 4 dims
+
+    for (uint t0 = 0u; t0 < n; t0 += 64u) {
+        // 1. Each invocation scores one position of the tile: q . k * scale.
+        uint t = t0 + tid;
+        float sc = -1e30;
+        if (t < n) {
+            sc = 0.0;
+            for (uint d = 0u; d < p.head_dim; d++) { sc += qh[d] * kc[t * p.kv_dim + kv_off + d]; }
+            sc *= p.scale;
+        }
+        s[tid] = sc;
+        barrier();
+
+        // 2. Everyone reads the whole tile. New max -> rescale what we have so far.
+        uint cnt = min(64u, n - t0);
+        float mt = m;
+        for (uint j = 0u; j < cnt; j++) { mt = max(mt, s[j]); }
+        float corr = exp(m - mt);
+        l *= corr;
+        acc *= corr;
+
+        // 3. Add this tile's weighted values. Neighbouring invocations read neighbouring dims of
+        //    the same V row: coalesced.
+        for (uint j = 0u; j < cnt; j++) {
+            float e = exp(s[j] - mt);
+            l += e;
+            uint row = (t0 + j) * p.kv_dim + kv_off;
+            for (uint k = 0u; k < 4u; k++) {
+                uint d = tid + 64u * k;
+                if (d < p.head_dim) { acc[k] += e * vc[row + d]; }
+            }
+        }
+        m = mt;
+        barrier();   // nobody may overwrite s[] while others still read it
+    }
+
+    for (uint k = 0u; k < 4u; k++) {
+        uint d = tid + 64u * k;
+        if (d < p.head_dim) { o[h * p.head_dim + d] = acc[k] / l; }
+    }
+}
+// ANCHOR_END: attn_main
