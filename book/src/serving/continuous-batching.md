@@ -150,7 +150,64 @@ composition" is a property people spend real effort to get on GPUs.
 
 ## Results
 
-**[TODO: measured numbers on an idle machine, before vs. after, at concurrency 1, 4 and 8.]**
+Same engine, same model (SmolLM2-1.7B Q4_K_M, 16 threads), same load test (closed loop, 32-token
+answers), run back to back: `--max-seqs 1` (one at a time, the old behaviour) vs. `--max-seqs 8`.
+
+| Clients | One at a time: tok/s | TTFT p50 | Batching: tok/s | TTFT p50 | ITL p50 (batching) |
+|---|---|---|---|---|---|
+| 1 | 15.3 | 0.48 s | 14.8 | 0.51 s | 49 ms |
+| 4 | 14.9 | 5.07 s | 21.5 | **1.49 s** | 117 ms |
+| 8 | 16.5 | 11.47 s | 21.1 | **2.99 s** | 230 ms |
+
+(The laptop was thermally throttled during this run; an earlier, cooler run gave 18.2 → 26.2 tok/s at 8
+clients, the same ~1.4× ratio. Compare columns within one run, never across runs.)
+
+**Time to first token improved 3.8× at 8 clients**, because nobody waits for seven other answers to
+finish before starting. That's the win users feel. **Throughput improved only ~1.3-1.4×**, and every
+user's stream got slower (inter-token latency 49 → 230 ms), because they now share each step.
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> Part II showed decode reads every weight per step, so 8 tokens per step should cost almost the
+> same as 1. Why didn't we get anywhere near 8× the throughput?
+
+`engine bench` measures it directly: one pure decode step for n sequences, no network, no prefill:
+
+```rust,ignore
+{{#include ../../../engine/src/bench.rs:batch_sweep}}
+```
+
+```text
+decode step time vs batch size (100 cached positions each):
+  forward():     42.7 ms/step  ->    23.4 tok/s   (single-sequence path, for reference)
+  batch  1:    49.5 ms/step  ->    20.2 tok/s total
+  batch  2:    87.3 ms/step  ->    22.9 tok/s total
+  batch  4:   138.8 ms/step  ->    28.8 tok/s total
+  batch  8:   242.4 ms/step  ->    33.0 tok/s total
+  batch 16:   476.1 ms/step  ->    33.6 tok/s total
+```
+
+The step time grows almost **linearly** with the batch. So the weights aren't the bottleneck any
+more: once each weight block is decoded once per batch, each *token* still needs its own load, sign
+trick, dot product, int-to-float conversion and scaled FMA for every 32-weight block. That's about
+the same instruction count per token as before. Batching amortized the *memory* traffic, and we
+promptly hit the *compute* limit of our kernels. On this CPU the two limits are close together
+(single-stream decode already ran at ~45% of the memory roofline), so batching has little room to work.
+
+A GPU is the opposite case. Its compute roof sits far above its memory roof (the ridge point is
+hundreds of FLOPs per byte, against single digits for our CPU), so a batch of 64 costs barely more
+than a batch of 1. That's why continuous batching is a 10-100× story on GPUs and a 1.4× story here.
+
+> [!WARNING]
+> **Common mistake: tuning before measuring the right thing**
+>
+> While building this chapter, I first guessed that decoding each weight block once per token was the
+> cost. So I wrote batched kernels that decode it once per group of 8 tokens (`simd.rs`,
+> `simd_batch`). They're correct and bit-identical, and they changed the load test by **nothing
+> measurable**. The batch sweep above is what showed the real shape of the cost. The second fix that
+> *did* matter (`matmul_batch_fused`, fusing Q/K/V and gate/up as in Part II) only got the batch-1 step
+> back to the speed of `forward()`. Measure the thing you're changing, in isolation, before and after.
 
 > [!NOTE]
 > **What could be different**

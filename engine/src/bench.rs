@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::batch::Item;
 use crate::generate::{GenParams, generate};
+use crate::kv::{BLOCK, PagedKv};
 use crate::gguf::Result;
 use crate::model::{Model, State};
 use crate::tokenizer::Tokenizer;
@@ -54,5 +56,46 @@ pub fn run(model: &Model, tok: &Tokenizer, state: &mut State, n_decode: usize) -
         decode * bytes / 1e9,
         100.0 * decode * bytes / (bw * 1e9)
     );
+    batch_sweep(model);
     Ok(())
 }
+
+// ANCHOR: batch_sweep
+/// Time one pure decode step (one new token for each of n sequences) for several n. This is the
+/// number continuous batching lives on: if a step of 8 costs about the same as a step of 1, we get
+/// 8x the throughput for free.
+fn batch_sweep(model: &Model) {
+    let c = &model.cfg;
+    let ctx: usize = 128; // each sequence: 100 cached positions, then the measured step at position 100
+    let mut kv = PagedKv::new(16 * ctx.div_ceil(BLOCK), c.n_layers, c.n_kv_heads * c.head_dim);
+    let seqs: Vec<Vec<u32>> = (0..16).map(|_| (0..ctx.div_ceil(BLOCK)).map(|_| kv.alloc().unwrap()).collect()).collect();
+    let prompt: Vec<u32> = (0..100).map(|i| 1000 + i).collect();
+    for b in &seqs {
+        model.forward_batch(&mut kv, &[Item { tokens: &prompt, start: 0, blocks: b, logits: false }]);
+    }
+    // Reference: Part I/II's single-sequence forward() at the same position, timed in the same run.
+    let mut st = crate::model::State::new(c, ctx);
+    for (pos, &t) in prompt.iter().enumerate() {
+        model.forward(&mut st, t, pos);
+    }
+    let t = Instant::now();
+    for _ in 0..5 {
+        model.forward(&mut st, 42, 100);
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
+    println!("\ndecode step time vs batch size (100 cached positions each):");
+    println!("  forward():  {ms:7.1} ms/step  ->  {:6.1} tok/s   (single-sequence path, for reference)", 1000.0 / ms);
+    let next = [42u32];
+    for n in [1, 2, 4, 8, 16] {
+        let items: Vec<Item> = seqs[..n].iter().map(|b| Item { tokens: &next, start: 100, blocks: b, logits: true }).collect();
+        model.forward_batch(&mut kv, &items); // warm-up
+        let reps = 5;
+        let t = Instant::now();
+        for _ in 0..reps {
+            model.forward_batch(&mut kv, &items);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        println!("  batch {n:2}: {ms:7.1} ms/step  ->  {:6.1} tok/s total", n as f64 * 1000.0 / ms);
+    }
+}
+// ANCHOR_END: batch_sweep

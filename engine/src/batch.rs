@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::kv::{BLOCK, PagedKv};
 use crate::model::{Model, rmsnorm_rows};
-use crate::ops::{self, dequant_row, matmul_batch, silu, softmax};
+use crate::ops::{self, dequant_row, matmul_batch, matmul_batch_fused, silu, softmax};
 use crate::quant::QVec;
 
 // ANCHOR: item
@@ -57,9 +57,7 @@ impl<'a> Model<'a> {
         for (l, layer) in self.layers.iter().enumerate() {
             rmsnorm_rows(&mut xb, &x, &layer.attn_norm, c.norm_eps, c.dim);
             xq.quantize(&xb);
-            matmul_batch(&mut q, &layer.wq, &xb, &xq, n);
-            matmul_batch(&mut k, &layer.wk, &xb, &xq, n);
-            matmul_batch(&mut v, &layer.wv, &xb, &xq, n);
+            matmul_batch_fused(&mut [(&mut q, &layer.wq), (&mut k, &layer.wk), (&mut v, &layer.wv)], &xb, &xq, n);
             // RoPE at each token's own position, then write K/V into its sequence's block.
             for (t, &(i, pos)) in who.iter().enumerate() {
                 self.rope(&mut q[t * q_dim..(t + 1) * q_dim], pos);
@@ -93,8 +91,7 @@ impl<'a> Model<'a> {
 
             rmsnorm_rows(&mut xb, &x, &layer.ffn_norm, c.norm_eps, c.dim);
             xq.quantize(&xb);
-            matmul_batch(&mut hb, &layer.w_gate, &xb, &xq, n);
-            matmul_batch(&mut hb2, &layer.w_up, &xb, &xq, n);
+            matmul_batch_fused(&mut [(&mut hb, &layer.w_gate), (&mut hb2, &layer.w_up)], &xb, &xq, n);
             hb.iter_mut().zip(&hb2).for_each(|(g, u)| *g = silu(*g) * u);
             xq.quantize(&hb);
             matmul_batch(&mut xb, &layer.w_down, &hb, &xq, n);

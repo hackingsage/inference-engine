@@ -193,7 +193,12 @@ pub struct Kernels {
     pub name: &'static str,
     /// [Q8_0, Q4_0, Q4_K, Q6_K]; None = the float path (ops::dot_row), version 1 of the engine.
     quant: Option<[QDot; 4]>,
+    /// Batched variants (one row x n tokens) for [Q8_0, Q4_K, Q6_K]; matmul_batch uses them if present.
+    batch: Option<[QDotN; 3]>,
 }
+
+/// One weight row against n tokens: `out[t]` = row . (token t's activations, at element t * cols).
+pub type QDotN = fn(&[u8], &QVec, usize, &mut [f32]);
 
 impl Kernels {
     fn for_dtype(&self, dtype: DType) -> Option<QDot> {
@@ -204,6 +209,16 @@ impl Kernels {
             DType::Q4_K => Some(q[2]),
             DType::Q6_K => Some(q[3]),
             DType::F32 | DType::F16 | DType::BF16 => None,
+        }
+    }
+
+    fn batch_for_dtype(&self, dtype: DType) -> Option<QDotN> {
+        let b = self.batch?;
+        match dtype {
+            DType::Q8_0 => Some(b[0]),
+            DType::Q4_K => Some(b[1]),
+            DType::Q6_K => Some(b[2]),
+            _ => None,
         }
     }
 }
@@ -218,6 +233,12 @@ macro_rules! checked {
         }
         wrapper as QDot
     }};
+    (batch $f:path) => {{
+        fn wrapper(row: &[u8], x: &QVec, cols: usize, out: &mut [f32]) {
+            unsafe { $f(row, x, cols, out) }
+        }
+        wrapper as QDotN
+    }};
 }
 
 pub fn kernels() -> &'static Kernels {
@@ -230,24 +251,27 @@ pub fn kernels() -> &'static Kernels {
             let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
             let vnni = avx2 && is_x86_feature_detected!("avxvnni");
             match forced.as_str() {
-                "float" => return Kernels { name: "float", quant: None },
-                "scalar" => return Kernels { name: "scalar", quant: Some(scalar) },
+                "float" => return Kernels { name: "float", quant: None, batch: None },
+                "scalar" => return Kernels { name: "scalar", quant: Some(scalar), batch: None },
                 "avx2" if avx2 => {
                     return Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
+                        batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
                     };
                 }
                 "" | "vnni" if vnni => {
                     return Kernels {
                         name: "avx-vnni",
                         quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), checked!(simd::dot_q6_k_vnni)]),
+                        batch: Some([checked!(batch simd::dot_q8_0_vnni_n), checked!(batch simd::dot_q4_k_vnni_n), checked!(batch simd::dot_q6_k_vnni_n)]),
                     };
                 }
                 "" if avx2 => {
                     return Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
+                        batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
                     };
                 }
                 "" => {}
@@ -255,9 +279,9 @@ pub fn kernels() -> &'static Kernels {
             }
         }
         if forced == "float" {
-            return Kernels { name: "float", quant: None };
+            return Kernels { name: "float", quant: None, batch: None };
         }
-        Kernels { name: "scalar", quant: Some(scalar) }
+        Kernels { name: "scalar", quant: Some(scalar), batch: None }
     })
 }
 // ANCHOR_END: kernels
@@ -314,27 +338,47 @@ pub fn matmul_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
 /// L1 cache) we compute its dot product with *all n tokens*. One weight byte now feeds 2n FLOPs
 /// instead of 2, which turns prefill from memory-bound into compute-bound.
 pub fn matmul_batch(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec, n: usize) {
-    assert_eq!(x.len(), n * w.cols, "matmul_batch: input is not n x cols");
-    assert_eq!(out.len(), n * w.rows, "matmul_batch: output is not n x rows");
-    let dot_q = kernels().for_dtype(w.dtype);
-    // Compute into a row-major (rows x n) buffer so each task owns one contiguous output chunk...
-    let mut t = vec![0f32; w.rows * n];
-    // At least ~16 dot products per task: with n = 1 (pure decode) a task per row costs more than its work.
-    t.par_chunks_mut(n).with_min_len((16 / n).max(1)).enumerate().for_each(|(i, outs)| {
-        let row = w.row(i);
-        for (tok, o) in outs.iter_mut().enumerate() {
-            *o = match dot_q {
-                Some(f) => f(row, xq.slice(tok * w.cols, w.cols)),
-                None => dot_row(w.dtype, row, &x[tok * w.cols..(tok + 1) * w.cols]),
-            };
+    matmul_batch_fused(&mut [(out, w)], x, xq, n);
+}
+
+/// Several batched matmuls sharing one input (Q/K/V, gate/up) in ONE parallel region, like
+/// `matmul_fused` does for single tokens: every fork-join costs ~30 us, so fewer is faster.
+pub fn matmul_batch_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec, n: usize) {
+    let k = kernels();
+    for (out, w) in jobs.iter() {
+        assert_eq!(x.len(), n * w.cols, "matmul_batch: input is not n x cols");
+        assert_eq!(out.len(), n * w.rows, "matmul_batch: output is not n x rows");
+    }
+    // Compute into row-major (rows x n) buffers so each task owns one contiguous output chunk...
+    let ws: Vec<&Weight> = jobs.iter().map(|(_, w)| *w).collect();
+    let mut ts: Vec<Vec<f32>> = ws.iter().map(|w| vec![0f32; w.rows * n]).collect();
+    ts.par_iter_mut()
+        .zip(ws.par_iter())
+        .flat_map(|(t, &w)| {
+            let (dot_q, dot_n) = (k.for_dtype(w.dtype), if n > 1 { k.batch_for_dtype(w.dtype) } else { None });
+            // At least ~16 dot products per task: with n = 1 a task per row costs more than its work.
+            t.par_chunks_mut(n).with_min_len((16 / n).max(1)).enumerate().map(move |(i, outs)| (w, dot_q, dot_n, i, outs))
+        })
+        .for_each(|(w, dot_q, dot_n, i, outs)| {
+            let row = w.row(i);
+            if let Some(f) = dot_n {
+                return f(row, xq, w.cols, outs); // decode each weight block once for up to 8 tokens
+            }
+            for (tok, o) in outs.iter_mut().enumerate() {
+                *o = match dot_q {
+                    Some(f) => f(row, xq.slice(tok * w.cols, w.cols)),
+                    None => dot_row(w.dtype, row, &x[tok * w.cols..(tok + 1) * w.cols]),
+                };
+            }
+        });
+    // ...then transpose to token-major. Sequential: it's a small copy, not worth a fork-join.
+    for ((out, w), t) in jobs.iter_mut().zip(&ts) {
+        for tok in 0..n {
+            for (i, o) in out[tok * w.rows..(tok + 1) * w.rows].iter_mut().enumerate() {
+                *o = t[i * n + tok];
+            }
         }
-    });
-    // ...then transpose to token-major. (rows x n floats: tiny next to the matmul itself.)
-    out.par_chunks_mut(w.rows).enumerate().for_each(|(tok, o)| {
-        for (i, v) in o.iter_mut().enumerate() {
-            *v = t[i * n + tok];
-        }
-    });
+    }
 }
 // ANCHOR_END: matmul_batch
 
