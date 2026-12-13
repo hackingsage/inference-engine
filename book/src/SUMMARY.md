@@ -48,6 +48,7 @@
 - [How a GPU Thinks](gpu/how-a-gpu-thinks.md)
 - [Vulkan From Zero: Your First Compute Shader](gpu/vulkan-first-shader.md)
 - [Matrix-Vector on the GPU](gpu/matvec.md)
+- [Q6_K, GPU Timestamps and One Whole Layer](gpu/q6k-and-timing.md)
 - [Designing the Backend Seam]()
 - [The Whole Forward Pass on the GPU]()
 
