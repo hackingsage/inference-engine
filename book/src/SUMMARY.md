@@ -54,9 +54,9 @@
 
 # Part VI: Shipping
 
-- [Testing Strategy]()
-- [CI and Publishing]()
-- [Where to Go Next]()
+- [Testing Strategy](ship/testing.md)
+- [CI and Publishing](ship/ci.md)
+- [Where to Go Next](ship/next.md)
 
 ---
 
