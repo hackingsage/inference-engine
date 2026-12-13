@@ -1,5 +1,11 @@
 # Inference Engine: a learning journey
 
+[![Read the book](https://img.shields.io/badge/read%20the%20book-Inference%20From%20Scratch-blue?style=for-the-badge)](https://hackingsage.github.io/inference-engine/)
+[![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
+
+> **📖 The book: [hackingsage.github.io/inference-engine](https://hackingsage.github.io/inference-engine/)**
+> 35 chapters that teach every line of this repo, from the first byte of a model file to a GPU forward pass.
+
 An LLM serving stack built from scratch, in three languages, each doing what it's best at:
 
 ```
@@ -82,7 +88,6 @@ python engine/tests/check_quants.py models/smollm2-1.7b-instruct-q4_k_m.gguf   #
 
 ## CI
 
-[![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
 
 `.github/workflows/ci.yml` runs the commands above (minus the two model-dependent scripts) on every push: Rust on Ubuntu and
 Windows (plus `--features vulkan`), Go with `-race`, Python 3.11 and 3.13, and the book (`python book/check_links.py`,
