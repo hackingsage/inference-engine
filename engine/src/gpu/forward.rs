@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use super::{ADD_SPV, ATTENTION_SPV, Buffer, Gpu, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_SPV, SILU_MUL_SPV, Timing, barrier, grid, upload};
+use super::{
+    ADD_SPV, ATTENTION_SPV, Buffer, Gpu, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_SPV,
+    SILU_MUL_SPV, Timing, barrier, grid, upload,
+};
 use crate::gguf::{DType, Gguf, Result};
 use crate::model::{Config, Model, State};
 use crate::ops::{Weight, dequant_row, dot, dot_row, rmsnorm, silu, softmax};
-use rayon::prelude::*;
 use crate::tokenizer::{Tokenizer, Utf8Stream};
+use rayon::prelude::*;
 
 // ANCHOR: program
 /// One compiled shader, shared by every dispatch that runs it. Part V's `Kernel` was a shader *and*
@@ -74,15 +77,22 @@ impl<'g> Program<'g> {
         };
         // SAFETY: every create-info points at locals that outlive the call; all handles are from `d`.
         unsafe {
-            p.set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
-            let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_words * 4)];
+            p.set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let ranges =
+                [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(push_words * 4)];
             let set_layouts = [p.set_layout];
             p.layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges),
                 None,
             )?;
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
             let made = d.create_compute_pipelines(
                 vk::PipelineCache::null(),
                 &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(p.layout)],
@@ -188,25 +198,35 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         }
         // ANCHOR: matvec_step
         // Upload `w` and describe `out = w @ input`.
-        let mut matvec = |bufs: &mut Vec<Buffer<'g>>, w: &Weight, input: usize, out: usize, wait: bool| -> Result<Step> {
-            let op = match w.dtype {
-                DType::Q8_0 => Op::MatVecQ8_0,
-                DType::Q4_K => Op::MatVecQ4K,
-                DType::Q6_K => Op::MatVecQ6K,
-                other => return Err(format!("no GPU mat-vec for {other:?}").into()),
+        let mut matvec =
+            |bufs: &mut Vec<Buffer<'g>>, w: &Weight, input: usize, out: usize, wait: bool| -> Result<Step> {
+                let op = match w.dtype {
+                    DType::Q8_0 => Op::MatVecQ8_0,
+                    DType::Q4_K => Op::MatVecQ4K,
+                    DType::Q6_K => Op::MatVecQ6K,
+                    other => return Err(format!("no GPU mat-vec for {other:?}").into()),
+                };
+                let (wbufs, _) = upload(gpu, w)?;
+                weight_bytes += w.data.len();
+                let mut ids: Vec<usize> = wbufs
+                    .into_iter()
+                    .map(|b| {
+                        bufs.push(b);
+                        bufs.len() - 1
+                    })
+                    .collect();
+                ids.extend([input, out]);
+                Ok(Step { op, bufs: ids, groups: grid(w.rows, max_x), push: vec![w.rows as u32, w.cols as u32], wait })
             };
-            let (wbufs, _) = upload(gpu, w)?;
-            weight_bytes += w.data.len();
-            let mut ids: Vec<usize> = wbufs.into_iter().map(|b| {
-                bufs.push(b);
-                bufs.len() - 1
-            }).collect();
-            ids.extend([input, out]);
-            Ok(Step { op, bufs: ids, groups: grid(w.rows, max_x), push: vec![w.rows as u32, w.cols as u32], wait })
-        };
         // ANCHOR_END: matvec_step
         let eps = c.norm_eps.to_bits(); // push constants are raw 32-bit words; the shader sees a float
-        let norm = |x: usize, w: usize, out: usize| Step { op: Op::RmsNorm, bufs: vec![x, w, out], groups: [1, 1], push: vec![c.dim as u32, eps], wait: true };
+        let norm = |x: usize, w: usize, out: usize| Step {
+            op: Op::RmsNorm,
+            bufs: vec![x, w, out],
+            groups: [1, 1],
+            push: vec![c.dim as u32, eps],
+            wait: true,
+        };
         let elementwise = |n: usize| [n.div_ceil(64) as u32, 1];
 
         // ANCHOR: record_layer
@@ -234,26 +254,50 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 op: Op::Attention,
                 bufs: vec![pos, q, kc, vc, att],
                 groups: [c.n_heads as u32, 1], // one workgroup per query head
-                push: vec![(c.n_heads / c.n_kv_heads) as u32, hd as u32, kv_dim as u32, (1.0 / (hd as f32).sqrt()).to_bits()],
+                push: vec![
+                    (c.n_heads / c.n_kv_heads) as u32,
+                    hd as u32,
+                    kv_dim as u32,
+                    (1.0 / (hd as f32).sqrt()).to_bits(),
+                ],
                 wait: true,
             });
             steps.push(matvec(&mut bufs, &layer.wo, att, xb, true)?);
-            steps.push(Step { op: Op::Add, bufs: vec![x, xb, x], groups: elementwise(c.dim), push: vec![c.dim as u32], wait: true });
+            steps.push(Step {
+                op: Op::Add,
+                bufs: vec![x, xb, x],
+                groups: elementwise(c.dim),
+                push: vec![c.dim as u32],
+                wait: true,
+            });
 
             // ---- feed-forward (SwiGLU) ----
             steps.push(norm(x, ffn_norm, xb));
             steps.push(matvec(&mut bufs, &layer.w_gate, xb, hb, true)?);
             steps.push(matvec(&mut bufs, &layer.w_up, xb, hb2, false)?);
-            steps.push(Step { op: Op::SiluMul, bufs: vec![hb, hb2], groups: elementwise(c.hidden_dim), push: vec![c.hidden_dim as u32], wait: true });
+            steps.push(Step {
+                op: Op::SiluMul,
+                bufs: vec![hb, hb2],
+                groups: elementwise(c.hidden_dim),
+                push: vec![c.hidden_dim as u32],
+                wait: true,
+            });
             steps.push(matvec(&mut bufs, &layer.w_down, hb, xb, true)?);
-            steps.push(Step { op: Op::Add, bufs: vec![x, xb, x], groups: elementwise(c.dim), push: vec![c.dim as u32], wait: true });
+            steps.push(Step {
+                op: Op::Add,
+                bufs: vec![x, xb, x],
+                groups: elementwise(c.dim),
+                push: vec![c.dim as u32],
+                wait: true,
+            });
         }
         let out_norm = vector(gpu, &mut bufs, &model.out_norm)?;
         steps.push(norm(x, out_norm, xb));
         steps.push(matvec(&mut bufs, &model.output, xb, logits, true)?);
         // ANCHOR_END: record_layer
 
-        let programs = PROGRAMS.iter().map(|&(spv, nb, pw)| Program::new(gpu, spv, nb, pw)).collect::<Result<Vec<_>>>()?;
+        let programs =
+            PROGRAMS.iter().map(|&(spv, nb, pw)| Program::new(gpu, spv, nb, pw)).collect::<Result<Vec<_>>>()?;
         let mut gm = GpuModel {
             gpu,
             ctx,
@@ -290,11 +334,23 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         // SAFETY: every handle is from `d`; create-infos point at locals. Handles stored in `self`
         // are destroyed by Drop even if a later step fails. The command buffer is new, so not in use.
         unsafe {
-            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(steps.len() as u32).pool_sizes(&sizes), None)?;
-            let sets = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts))?;
+            self.pool = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().max_sets(steps.len() as u32).pool_sizes(&sizes),
+                None,
+            )?;
+            let sets = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts),
+            )?;
             let infos: Vec<Vec<[vk::DescriptorBufferInfo; 1]>> = steps
                 .iter()
-                .map(|s| s.bufs.iter().map(|&b| [vk::DescriptorBufferInfo { buffer: self.bufs[b].buf, offset: 0, range: vk::WHOLE_SIZE }]).collect())
+                .map(|s| {
+                    s.bufs
+                        .iter()
+                        .map(|&b| {
+                            [vk::DescriptorBufferInfo { buffer: self.bufs[b].buf, offset: 0, range: vk::WHOLE_SIZE }]
+                        })
+                        .collect()
+                })
                 .collect();
             let mut writes = Vec::new();
             for (set, step_infos) in sets.iter().zip(&infos) {
@@ -310,7 +366,9 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             }
             d.update_descriptor_sets(&writes, &[]);
 
-            self.cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
+            self.cmd = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1),
+            )?[0];
             let cmd = self.cmd;
             // No ONE_TIME_SUBMIT: this buffer is submitted once per token, for the model's lifetime.
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
@@ -320,7 +378,12 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             }
             for (s, set) in steps.iter().zip(&sets) {
                 if s.wait {
-                    barrier(d, cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                    barrier(
+                        d,
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                    );
                 }
                 let p = &self.programs[s.op as usize];
                 let push: Vec<u8> = s.push.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -347,10 +410,14 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         let mut row = vec![0f32; self.cfg.dim];
         dequant_row(self.embd.dtype, self.embd.row(token as usize), &mut row);
         // Same f32 expression as Model::rope, so both backends rotate by bit-identical angles.
-        let cs: Vec<f32> = self.rope_inv_freq.iter().flat_map(|&inv| {
-            let (sin, cos) = (pos as f32 * inv).sin_cos();
-            [cos, sin]
-        }).collect();
+        let cs: Vec<f32> = self
+            .rope_inv_freq
+            .iter()
+            .flat_map(|&inv| {
+                let (sin, cos) = (pos as f32 * inv).sin_cos();
+                [cos, sin]
+            })
+            .collect();
         // The previous submit has finished (submit waits for its fence), so the GPU isn't using these.
         self.bufs[self.x].write_f32(&row);
         self.bufs[self.pos].write(&(pos as u32).to_le_bytes());
@@ -395,8 +462,22 @@ struct Run {
 
 // ANCHOR: greedy
 /// Greedy generation on the GPU. Prefill is just the decode step, token by token.
-fn run_gpu(gm: &mut GpuModel, tok: &Tokenizer, prompt: &[u32], max_tokens: usize, keep_logits: bool, mut on_text: impl FnMut(&str)) -> Result<Run> {
-    let mut run = Run { tokens: Vec::new(), logits: Vec::new(), prompt_len: prompt.len(), prefill: Duration::ZERO, decode: Duration::ZERO, gpu_times: Vec::new() };
+fn run_gpu(
+    gm: &mut GpuModel,
+    tok: &Tokenizer,
+    prompt: &[u32],
+    max_tokens: usize,
+    keep_logits: bool,
+    mut on_text: impl FnMut(&str),
+) -> Result<Run> {
+    let mut run = Run {
+        tokens: Vec::new(),
+        logits: Vec::new(),
+        prompt_len: prompt.len(),
+        prefill: Duration::ZERO,
+        decode: Duration::ZERO,
+        gpu_times: Vec::new(),
+    };
     let mut utf8 = Utf8Stream::default();
     let t0 = Instant::now();
     let mut id = prompt[0];
@@ -446,7 +527,9 @@ impl<'m, 'a> Reference<'m, 'a> {
     fn forward(&mut self, token: u32, pos: usize) -> Vec<f32> {
         let (m, c) = (self.model, &self.model.cfg);
         let (hd, kv_dim) = (c.head_dim, c.n_kv_heads * c.head_dim);
-        let mv = |w: &Weight, x: &[f32]| -> Vec<f32> { (0..w.rows).into_par_iter().map(|r| dot_row(w.dtype, w.row(r), x)).collect() };
+        let mv = |w: &Weight, x: &[f32]| -> Vec<f32> {
+            (0..w.rows).into_par_iter().map(|r| dot_row(w.dtype, w.row(r), x)).collect()
+        };
         let norm = |x: &[f32], w: &[f32]| {
             let mut out = vec![0.0; x.len()];
             rmsnorm(&mut out, x, w, c.norm_eps);
@@ -466,7 +549,8 @@ impl<'m, 'a> Reference<'m, 'a> {
             for (h, out) in att.chunks_mut(hd).enumerate() {
                 let off = base + (h / (c.n_heads / c.n_kv_heads)) * hd;
                 let qh = &q[h * hd..][..hd];
-                let mut sc: Vec<f32> = (0..=pos).map(|t| dot(qh, &self.k[off + t * kv_dim..][..hd]) / (hd as f32).sqrt()).collect();
+                let mut sc: Vec<f32> =
+                    (0..=pos).map(|t| dot(qh, &self.k[off + t * kv_dim..][..hd]) / (hd as f32).sqrt()).collect();
                 softmax(&mut sc);
                 for (t, a) in sc.iter().enumerate() {
                     out.iter_mut().zip(&self.v[off + t * kv_dim..][..hd]).for_each(|(o, v)| *o += a * v);
@@ -474,7 +558,8 @@ impl<'m, 'a> Reference<'m, 'a> {
             }
             x.iter_mut().zip(mv(&layer.wo, &att)).for_each(|(x, d)| *x += d);
             let xb = norm(&x, &layer.ffn_norm);
-            let h: Vec<f32> = mv(&layer.w_gate, &xb).iter().zip(mv(&layer.w_up, &xb)).map(|(g, u)| silu(*g) * u).collect();
+            let h: Vec<f32> =
+                mv(&layer.w_gate, &xb).iter().zip(mv(&layer.w_up, &xb)).map(|(g, u)| silu(*g) * u).collect();
             x.iter_mut().zip(mv(&layer.w_down, &h)).for_each(|(x, d)| *x += d);
         }
         mv(&m.output, &norm(&x, &m.out_norm))
@@ -521,7 +606,9 @@ fn check_against_cpu(model: &Model, ctx: usize, run: &Run, verbose: bool) -> (Ch
         let (a_cpu, a_gpu, a_ref) = (argmax(cpu), argmax(gpu), argmax(&exact));
         if verbose {
             let mark = if a_cpu == a_gpu { "" } else { "  <- argmax differs" };
-            println!("  pos {pos:3}: gpu-cpu abs {abs:.2e} rel {gc:.2e} | gpu-ref rel {gr:.2e} | cpu-ref rel {cr:.2e} | argmax cpu {a_cpu} gpu {a_gpu} ref {a_ref}{mark}");
+            println!(
+                "  pos {pos:3}: gpu-cpu abs {abs:.2e} rel {gc:.2e} | gpu-ref rel {gr:.2e} | cpu-ref rel {cr:.2e} | argmax cpu {a_cpu} gpu {a_gpu} ref {a_ref}{mark}"
+            );
         }
         ck.steps += 1;
         ck.max_abs_gpu_cpu = ck.max_abs_gpu_cpu.max(abs);
