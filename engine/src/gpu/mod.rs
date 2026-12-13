@@ -1,14 +1,17 @@
 //! A Vulkan compute prototype (only built with `--features vulkan`). Book, Part V.
 //!
-//! This is groundwork for a GPU backend, not the backend itself: it can create a device, allocate
-//! buffers, build compute pipelines from the SPIR-V that build.rs compiled, and run a dispatch.
-//! `engine gpu-info` and `engine gpu-test` (cmd.rs) use it. Nothing in the forward pass does yet.
+//! The groundwork: create a device, allocate buffers, build compute pipelines from the SPIR-V that
+//! build.rs compiled, and run a dispatch.
+//! `engine gpu-info` and `engine gpu-test` (cmd.rs) use it, and forward.rs builds the whole
+//! decode forward pass from it (`engine gpu-generate`).
 //!
 //! Ownership: `Gpu` owns the instance and device. `Buffer` and `Kernel` borrow the `Gpu`, so the
 //! borrow checker guarantees they are dropped (and their Vulkan objects destroyed) before it is.
 
 mod cmd;
+mod forward;
 pub use cmd::{info, test};
+pub use forward::generate;
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,10 @@ pub const ADD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add.spv"));
 pub const MATVEC_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0.spv"));
 pub const MATVEC_Q4_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
 pub const MATVEC_Q6_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q6_k.spv"));
+pub const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
+pub const ROPE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
+pub const ATTENTION_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv"));
+pub const SILU_MUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_mul.spv"));
 
 // ANCHOR: gpu
 /// One Vulkan device with one compute queue: everything needed to run a compute shader.
@@ -187,8 +194,20 @@ impl Gpu {
             // Make the shaders' writes visible to the CPU, which reads them through the mapping.
             barrier(d, self.cmd, vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
             d.end_command_buffer(self.cmd)?;
+            self.submit(self.cmd)
+        }
+    }
 
-            let cmds = [self.cmd];
+    /// Submit a recorded command buffer, wait for it, and read the timestamps if it wrote them.
+    ///
+    /// # Safety
+    /// `cmd` must be a fully recorded command buffer of this device that is not in use, and if
+    /// `self.timestamps` is not null it must write queries 0 and 1 of it.
+    unsafe fn submit(&self, cmd: vk::CommandBuffer) -> Result<Timing> {
+        let d = &self.device;
+        // SAFETY: forwarded to the caller; the fence is unsignalled (every submit resets it).
+        unsafe {
+            let cmds = [cmd];
             let t = Instant::now();
             d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
             let waited = d.wait_for_fences(&[self.fence], true, 10_000_000_000); // 10 s, in ns
@@ -203,7 +222,7 @@ impl Gpu {
             d.reset_fences(&[self.fence])?;
 
             let mut gpu = None;
-            if ts {
+            if self.timestamps != vk::QueryPool::null() {
                 let mut t = [0u64; 2];
                 d.get_query_pool_results(self.timestamps, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
                 // Ticks -> ns. Only the low `timestamp_valid_bits` count, and the counter may wrap.
@@ -511,30 +530,37 @@ pub struct MatVec<'g> {
     pub groups: [u32; 2],
 }
 
+/// Upload a quantized matrix in the layout its mat-vec shader reads (repacked for Q8_0 and Q6_K,
+/// as is for Q4_K). Returns the weight buffers, in binding order, and that shader's SPIR-V.
+pub fn upload<'g>(gpu: &'g Gpu, w: &Weight) -> Result<(Vec<Buffer<'g>>, &'static [u8])> {
+    let (parts, spv) = match w.dtype {
+        DType::Q8_0 => {
+            let (qs, ds) = repack(w.data, 34, 0);
+            (vec![qs, ds], MATVEC_Q8_0_SPV)
+        }
+        DType::Q6_K => {
+            let (qs, ds) = repack(w.data, 210, 208);
+            (vec![qs, ds], MATVEC_Q6_K_SPV)
+        }
+        DType::Q4_K => (vec![w.data.to_vec()], MATVEC_Q4_K_SPV), // 144-byte blocks: already aligned
+        other => return Err(format!("no GPU mat-vec shader for {other:?}").into()),
+    };
+    let max = gpu.props.limits.max_storage_buffer_range as usize;
+    if let Some(p) = parts.iter().find(|p| p.len() > max) {
+        return Err(format!("{} bytes in one binding, more than maxStorageBufferRange ({max})", p.len()).into());
+    }
+    let mut weights = Vec::new();
+    for p in &parts {
+        let mut b = gpu.buffer(p.len())?;
+        b.write(p);
+        weights.push(b);
+    }
+    Ok((weights, spv))
+}
+
 impl<'g> MatVec<'g> {
     pub fn new(gpu: &'g Gpu, w: &Weight, x: &Buffer, out: &Buffer) -> Result<MatVec<'g>> {
-        let (parts, spv) = match w.dtype {
-            DType::Q8_0 => {
-                let (qs, ds) = repack(w.data, 34, 0);
-                (vec![qs, ds], MATVEC_Q8_0_SPV)
-            }
-            DType::Q6_K => {
-                let (qs, ds) = repack(w.data, 210, 208);
-                (vec![qs, ds], MATVEC_Q6_K_SPV)
-            }
-            DType::Q4_K => (vec![w.data.to_vec()], MATVEC_Q4_K_SPV), // 144-byte blocks: already aligned
-            other => return Err(format!("no GPU mat-vec shader for {other:?}").into()),
-        };
-        let max = gpu.props.limits.max_storage_buffer_range as usize;
-        if let Some(p) = parts.iter().find(|p| p.len() > max) {
-            return Err(format!("{} bytes in one binding, more than maxStorageBufferRange ({max})", p.len()).into());
-        }
-        let mut weights = Vec::new();
-        for p in &parts {
-            let mut b = gpu.buffer(p.len())?;
-            b.write(p);
-            weights.push(b);
-        }
+        let (weights, spv) = upload(gpu, w)?;
         let mut bufs: Vec<_> = weights.iter().collect();
         bufs.extend([x, out]);
         let kernel = Kernel::new(gpu, spv, &bufs, 2)?;

@@ -1,0 +1,33 @@
+#version 450
+// ANCHOR: rope
+// RoPE on q (in place) and k, then K and V into this layer's cache at row `pos`. One invocation
+// per (even, odd) pair: pairs 0..q_dim/2 are q's, the next kv_dim/2 are k's. The CPU writes the
+// angles' cos and sin for this position into `cs` before every submit (see GpuModel::step).
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Pos { uint pos; };
+layout(std430, set = 0, binding = 1) readonly buffer CS { vec2 cs[]; };   // (cos, sin) per pair
+layout(std430, set = 0, binding = 2) buffer Q { vec2 q[]; };
+layout(std430, set = 0, binding = 3) readonly buffer K { vec2 k[]; };
+layout(std430, set = 0, binding = 4) readonly buffer V { vec2 v[]; };
+layout(std430, set = 0, binding = 5) buffer KC { vec2 kc[]; };          // [ctx][kv_dim] floats
+layout(std430, set = 0, binding = 6) buffer VC { vec2 vc[]; };
+
+layout(push_constant) uniform Params { uint q_pairs; uint kv_pairs; uint head_pairs; } p;
+
+vec2 rotate(vec2 ab, vec2 c) {
+    return vec2(ab.x * c.x - ab.y * c.y, ab.x * c.y + ab.y * c.x);  // exactly model.rs's rope()
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.q_pairs) {
+        q[i] = rotate(q[i], cs[i % p.head_pairs]);
+    } else if (i < p.q_pairs + p.kv_pairs) {
+        uint j = i - p.q_pairs;
+        uint row = pos * p.kv_pairs;                     // this position's row in the cache
+        kc[row + j] = rotate(k[j], cs[j % p.head_pairs]);
+        vc[row + j] = v[j];                              // V is not rotated, only stored
+    }
+}
+// ANCHOR_END: rope

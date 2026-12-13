@@ -93,6 +93,15 @@ fn run() -> Result<()> {
     match args.cmd.as_str() {
         "gpu-info" => return gpu::info(),
         "gpu-test" => return gpu::test(Path::new(args.req("model")?)),
+        "gpu-generate" => {
+            return gpu::generate(
+                Path::new(args.req("model")?),
+                args.req("prompt")?,
+                args.num("max-tokens", 64)?,
+                args.num("ctx", 1024)?,
+                args.get("check").is_some_and(|v| v != "0"),
+            );
+        }
         _ => {}
     }
 
