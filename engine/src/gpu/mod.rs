@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::gguf::Result;
+use crate::gguf::{DType, Result};
+use crate::ops::Weight;
 
 /// SPIR-V compiled from src/gpu/shaders/*.comp by build.rs.
 pub const ADD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add.spv"));
 pub const MATVEC_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0.spv"));
 pub const MATVEC_Q4_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
+pub const MATVEC_Q6_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q6_k.spv"));
 
 // ANCHOR: gpu
 /// One Vulkan device with one compute queue: everything needed to run a compute shader.
@@ -29,13 +31,37 @@ pub struct Gpu {
     pub pdev: vk::PhysicalDevice,
     pub props: vk::PhysicalDeviceProperties,
     mem_props: vk::PhysicalDeviceMemoryProperties,
+    /// The queue family we submit to, and whether it is compute-only (see `pick_queue_family`).
+    pub family: u32,
+    pub compute_only: bool,
+    /// Which bits of a timestamp are valid (0 = this queue family has no timestamps).
+    timestamp_mask: u64,
     device: ash::Device,
     queue: vk::Queue,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
+    timestamps: vk::QueryPool, // 2 queries: before and after the work; null if unsupported
 }
 // ANCHOR_END: gpu
+
+/// What one submission cost. `wall`: CPU clock from vkQueueSubmit to the fence. `gpu`: the GPU's own
+/// clock between the first and the last command (timestamp queries), None if the queue can't do that.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub wall: Duration,
+    pub gpu: Option<Duration>,
+}
+
+/// One dispatch to record: `kernel` with a 2-D grid of `groups` workgroups and these push constants.
+/// `wait`: put a pipeline barrier before it, so it sees everything earlier dispatches wrote.
+#[derive(Clone, Copy)]
+pub struct Dispatch<'a> {
+    pub kernel: &'a Kernel<'a>,
+    pub groups: [u32; 2],
+    pub push: &'a [u32],
+    pub wait: bool,
+}
 
 impl Gpu {
     // ANCHOR: gpu_new
@@ -46,7 +72,7 @@ impl Gpu {
         let app = vk::ApplicationInfo::default().application_name(c"engine").api_version(vk::API_VERSION_1_1);
         // SAFETY: `app` and the create-info live until the call returns.
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)? };
-        // From here on, errors must destroy the instance: `Partial` does it unless we disarm it.
+        // Until the device exists, errors must destroy the instance: `Partial` does it unless disarmed.
         let partial = Partial(&instance);
 
         // Pick a GPU: prefer a real one (discrete or integrated) over a CPU emulation like llvmpipe.
@@ -69,52 +95,52 @@ impl Gpu {
                 instance.get_physical_device_queue_family_properties(pdev),
             )
         };
-        let family = families
-            .iter()
-            .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            .ok_or("device has no compute queue")? as u32;
+        let flags: Vec<_> = families.iter().map(|f| f.queue_flags).collect();
+        let family = pick_queue_family(&flags).ok_or("device has no compute queue")?;
+        let bits = families[family as usize].timestamp_valid_bits;
 
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         // SAFETY: `qinfo` points at live data; `family` is a valid index for `pdev`.
         let device = unsafe { instance.create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo), None)? };
-        // SAFETY: valid device; we asked for exactly one queue in `family`. If any of the creations
-        // below fails we destroy what exists so far (null handles are ignored by vkDestroy*).
-        let made = unsafe {
-            let queue = device.get_device_queue(family, 0);
-            let pool = device.create_command_pool(
+        std::mem::forget(partial);
+
+        // From here on, `Drop for Gpu` cleans up after any error: it destroys the device and instance,
+        // and vkDestroy* ignores the null handles of whatever wasn't created yet.
+        let mut gpu = Gpu {
+            _entry: entry,
+            instance,
+            pdev,
+            props,
+            mem_props,
+            family,
+            compute_only: !flags[family as usize].contains(vk::QueueFlags::GRAPHICS),
+            timestamp_mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
+            device,
+            queue: vk::Queue::null(),
+            pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            timestamps: vk::QueryPool::null(),
+        };
+        let d = &gpu.device;
+        // SAFETY: valid device; we asked for exactly one queue in `family`; create-infos are locals.
+        unsafe {
+            gpu.queue = d.get_device_queue(family, 0);
+            gpu.pool = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(family)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
-            );
-            match pool {
-                Ok(pool) => {
-                    let alloc = vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
-                    match (device.allocate_command_buffers(&alloc), device.create_fence(&vk::FenceCreateInfo::default(), None)) {
-                        (Ok(cmd), Ok(fence)) => Ok((queue, pool, cmd[0], fence)),
-                        (cmd, fence) => {
-                            if let Ok(f) = fence {
-                                device.destroy_fence(f, None);
-                            }
-                            device.destroy_command_pool(pool, None); // frees its command buffers too
-                            Err(cmd.err().or(fence.err()).unwrap_or(vk::Result::ERROR_UNKNOWN))
-                        }
-                    }
-                }
-                Err(e) => Err(e),
+            )?;
+            gpu.cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
+            gpu.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            if bits > 0 {
+                let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
+                gpu.timestamps = d.create_query_pool(&info, None)?;
             }
-        };
-        let (queue, pool, cmd, fence) = match made {
-            Ok(v) => v,
-            Err(e) => {
-                // SAFETY: nothing else was created on this device.
-                unsafe { device.destroy_device(None) };
-                return Err(e.into());
-            }
-        };
-        std::mem::forget(partial);
-        Ok(Gpu { _entry: entry, instance, pdev, props, mem_props, device, queue, pool, cmd, fence })
+        }
+        Ok(gpu)
     }
     // ANCHOR_END: gpu_new
 
@@ -123,32 +149,42 @@ impl Gpu {
     }
 
     // ANCHOR: run
-    /// Record `reps` dispatches of `k` (with `groups` workgroups each), submit them, and wait.
-    /// Returns the wall time from submit to fence signal.
-    pub fn run(&self, k: &Kernel, groups: u32, push: &[u32], reps: u32) -> Result<Duration> {
-        let push: Vec<u8> = push.iter().flat_map(|v| v.to_le_bytes()).collect();
+    /// Record `steps` into the command buffer, submit it, wait, and say how long it took.
+    pub fn run_seq(&self, steps: &[Dispatch]) -> Result<Timing> {
         let d = &self.device;
-        // SAFETY: the command buffer, fence and kernel objects belong to this device, and the
-        // previous submission has completed (every `run` waits for its fence before returning), so
-        // the command buffer is not in use and may be reset and re-recorded.
+        let ts = self.timestamps != vk::QueryPool::null();
+        // SAFETY: the command buffer, fence, query pool and kernel objects belong to this device, and
+        // the previous submission has completed (every `run_seq` waits for its fence before
+        // returning), so the command buffer is not in use and may be reset and re-recorded.
         unsafe {
             d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(
                 self.cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
-            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, k.layout, 0, &[k.set], &[]);
-            d.cmd_push_constants(self.cmd, k.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
-            for i in 0..reps {
-                if i > 0 {
-                    // Every repetition writes the same output buffer: make the next dispatch wait
-                    // for the previous one's writes (a write-after-write hazard otherwise).
+            if ts {
+                // Timestamp 0 is written when the GPU starts on the commands after it...
+                d.cmd_reset_query_pool(self.cmd, self.timestamps, 0, 2);
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.timestamps, 0);
+            }
+            for s in steps {
+                if s.wait {
+                    // Make this dispatch wait for the previous ones' writes (read-after-write, and
+                    // write-after-write when they share an output buffer).
                     barrier(d, self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
                 }
-                d.cmd_dispatch(self.cmd, groups, 1, 1);
+                let k = s.kernel;
+                let push: Vec<u8> = s.push.iter().flat_map(|v| v.to_le_bytes()).collect();
+                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, k.layout, 0, &[k.set], &[]);
+                d.cmd_push_constants(self.cmd, k.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                d.cmd_dispatch(self.cmd, s.groups[0], s.groups[1], 1);
             }
-            // Make the shader's writes visible to the CPU, which reads them through the mapping.
+            if ts {
+                // ...and timestamp 1 once everything before it has completely finished.
+                d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.timestamps, 1);
+            }
+            // Make the shaders' writes visible to the CPU, which reads them through the mapping.
             barrier(d, self.cmd, vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
             d.end_command_buffer(self.cmd)?;
 
@@ -156,7 +192,7 @@ impl Gpu {
             let t = Instant::now();
             d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
             let waited = d.wait_for_fences(&[self.fence], true, 10_000_000_000); // 10 s, in ns
-            let dt = t.elapsed();
+            let wall = t.elapsed();
             // A timeout here means the GPU is still running our commands. Then the fence must not
             // be reset and the command buffer not reused: wait for the device before erroring.
             if let Err(e) = waited {
@@ -165,8 +201,23 @@ impl Gpu {
                 return Err(format!("waiting for the GPU: {e}").into());
             }
             d.reset_fences(&[self.fence])?;
-            Ok(dt)
+
+            let mut gpu = None;
+            if ts {
+                let mut t = [0u64; 2];
+                d.get_query_pool_results(self.timestamps, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
+                // Ticks -> ns. Only the low `timestamp_valid_bits` count, and the counter may wrap.
+                let ticks = t[1].wrapping_sub(t[0]) & self.timestamp_mask;
+                gpu = Some(Duration::from_nanos((ticks as f64 * self.props.limits.timestamp_period as f64) as u64));
+            }
+            Ok(Timing { wall, gpu })
         }
+    }
+
+    /// `reps` dispatches of one kernel, each waiting for the previous one (they share an output).
+    pub fn run(&self, k: &Kernel, groups: [u32; 2], push: &[u32], reps: u32) -> Result<Timing> {
+        let steps: Vec<_> = (0..reps).map(|i| Dispatch { kernel: k, groups, push, wait: i > 0 }).collect();
+        self.run_seq(&steps)
     }
     // ANCHOR_END: run
 
@@ -226,9 +277,11 @@ unsafe fn barrier(d: &ash::Device, cmd: vk::CommandBuffer, dst_stage: vk::Pipeli
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: Buffers and Kernels borrow the Gpu, so they are already gone. Wait for any work in
-        // flight, then destroy children before parents.
+        // flight, then destroy children before parents. Handles `Gpu::new` didn't get to are null,
+        // which vkDestroy* ignores.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.device.destroy_query_pool(self.timestamps, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
@@ -241,11 +294,20 @@ impl Drop for Gpu {
 struct Partial<'a>(&'a ash::Instance);
 impl Drop for Partial<'_> {
     fn drop(&mut self) {
-        // SAFETY: only alive while nothing else has been created from the instance... except a
-        // device, which `Gpu::new` destroys itself before returning an error.
+        // SAFETY: only alive while nothing has been created from the instance yet.
         unsafe { self.0.destroy_instance(None) };
     }
 }
+
+// ANCHOR: pick_queue_family
+/// Prefer a compute-only queue family (no GRAPHICS): on many GPUs it maps to hardware that runs
+/// compute alongside whatever the desktop is drawing. Fall back to any family that can compute.
+pub fn pick_queue_family(families: &[vk::QueueFlags]) -> Option<u32> {
+    let compute = |f: &&vk::QueueFlags| f.contains(vk::QueueFlags::COMPUTE);
+    let only = families.iter().position(|f| compute(&f) && !f.contains(vk::QueueFlags::GRAPHICS));
+    only.or_else(|| families.iter().position(|f| compute(&f))).map(|i| i as u32)
+}
+// ANCHOR_END: pick_queue_family
 
 // ANCHOR: pick_memory_type
 /// Choose a memory type for a buffer the CPU writes and the GPU reads. On an integrated GPU, CPU and
@@ -407,30 +469,89 @@ impl Drop for Kernel<'_> {
 }
 // ANCHOR_END: kernel
 
-// ANCHOR: repack_q8_0
-/// Q8_0 blocks are 34 bytes (f16 scale + 32 int8), so most blocks start at an address that isn't a
-/// multiple of 4, and GLSL can only load whole 32-bit uints. Split the matrix into two arrays the
-/// shader can index directly: all the int8 weights (row-major), then all the f16 scales.
-/// Same total bytes as the file, so bandwidth numbers stay comparable.
-pub fn repack_q8_0(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    assert_eq!(data.len() % 34, 0, "Q8_0 data must be whole 34-byte blocks");
-    let nb = data.len() / 34;
-    let mut qs = Vec::with_capacity(nb * 32);
+// ANCHOR: repack
+/// Q8_0 blocks are 34 bytes (f16 scale + 32 int8), Q6_K super-blocks 210 (208 bytes of weights and
+/// scales, then an f16), so most blocks start at an address that isn't a multiple of 4, and GLSL can
+/// only load whole 32-bit uints. Split the matrix into two arrays the shader can index directly:
+/// every block minus its 2-byte f16 at offset `d_at` (32 or 208 bytes, both whole uints), then all
+/// the f16s. Same total bytes as the file, so bandwidth numbers stay comparable.
+pub fn repack(data: &[u8], block: usize, d_at: usize) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(data.len() % block, 0, "data must be whole {block}-byte blocks");
+    assert_eq!((block - 2) % 4, 0, "the rest of a block must be whole uints");
+    let nb = data.len() / block;
+    let mut qs = Vec::with_capacity(nb * (block - 2));
     let mut ds = Vec::with_capacity(nb * 2 + 2);
-    for blk in data.chunks_exact(34) {
-        ds.extend_from_slice(&blk[..2]);
-        qs.extend_from_slice(&blk[2..]);
+    for blk in data.chunks_exact(block) {
+        qs.extend_from_slice(&blk[..d_at]);
+        ds.extend_from_slice(&blk[d_at..d_at + 2]);
+        qs.extend_from_slice(&blk[d_at + 2..]);
     }
     ds.resize(ds.len().next_multiple_of(4), 0); // whole uints
     (qs, ds)
 }
-// ANCHOR_END: repack_q8_0
+// ANCHOR_END: repack
+
+// ANCHOR: grid
+/// Workgroups for `rows` rows, one per row, as a 2-D grid: one dimension holds at most `max_x`
+/// (maxComputeWorkGroupCount[0], 65,536 here), so taller matrices wrap into more grid rows. The
+/// shaders compute `row = y * width + x` and skip the few slots past the end.
+pub fn grid(rows: usize, max_x: u32) -> [u32; 2] {
+    let x = rows.clamp(1, max_x as usize);
+    [x as u32, rows.div_ceil(x) as u32]
+}
+// ANCHOR_END: grid
+
+// ANCHOR: matvec
+/// A quantized matrix uploaded to the GPU, bound to an input `x` and an output buffer: ready to
+/// dispatch `out = W @ x`.
+pub struct MatVec<'g> {
+    pub kernel: Kernel<'g>, // declared first: dropped before the buffers it points at
+    _weights: Vec<Buffer<'g>>,
+    pub push: [u32; 2],
+    pub groups: [u32; 2],
+}
+
+impl<'g> MatVec<'g> {
+    pub fn new(gpu: &'g Gpu, w: &Weight, x: &Buffer, out: &Buffer) -> Result<MatVec<'g>> {
+        let (parts, spv) = match w.dtype {
+            DType::Q8_0 => {
+                let (qs, ds) = repack(w.data, 34, 0);
+                (vec![qs, ds], MATVEC_Q8_0_SPV)
+            }
+            DType::Q6_K => {
+                let (qs, ds) = repack(w.data, 210, 208);
+                (vec![qs, ds], MATVEC_Q6_K_SPV)
+            }
+            DType::Q4_K => (vec![w.data.to_vec()], MATVEC_Q4_K_SPV), // 144-byte blocks: already aligned
+            other => return Err(format!("no GPU mat-vec shader for {other:?}").into()),
+        };
+        let max = gpu.props.limits.max_storage_buffer_range as usize;
+        if let Some(p) = parts.iter().find(|p| p.len() > max) {
+            return Err(format!("{} bytes in one binding, more than maxStorageBufferRange ({max})", p.len()).into());
+        }
+        let mut weights = Vec::new();
+        for p in &parts {
+            let mut b = gpu.buffer(p.len())?;
+            b.write(p);
+            weights.push(b);
+        }
+        let mut bufs: Vec<_> = weights.iter().collect();
+        bufs.extend([x, out]);
+        let kernel = Kernel::new(gpu, spv, &bufs, 2)?;
+        let groups = grid(w.rows, gpu.props.limits.max_compute_work_group_count[0]);
+        Ok(MatVec { kernel, _weights: weights, push: [w.rows as u32, w.cols as u32], groups })
+    }
+
+    pub fn dispatch(&self, wait: bool) -> Dispatch<'_> {
+        Dispatch { kernel: &self.kernel, groups: self.groups, push: &self.push, wait }
+    }
+}
+// ANCHOR_END: matvec
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::DType;
-    use crate::ops::dequant_row;
+    use crate::ops::{dequant_row, f16_to_f32};
 
     #[test]
     fn repack_q8_0_keeps_every_weight() {
@@ -440,16 +561,77 @@ mod tests {
             data.extend_from_slice(&scale.to_le_bytes());
             data.extend((0..32).map(|j| (base - j * 3) as i8 as u8));
         }
-        let (qs, ds) = repack_q8_0(&data);
+        let (qs, ds) = repack(&data, 34, 0);
         assert_eq!((qs.len(), ds.len()), (96, 8));
         // Rebuild what the shader computes for weight i, and compare with the CPU dequantizer.
         let mut want = vec![0f32; 96];
         dequant_row(DType::Q8_0, &data, &mut want);
         for i in 0..96 {
             let b = i / 32;
-            let d = crate::ops::f16_to_f32(u16::from_le_bytes([ds[2 * b], ds[2 * b + 1]]));
+            let d = f16_to_f32(u16::from_le_bytes([ds[2 * b], ds[2 * b + 1]]));
             assert_eq!(d * qs[i] as i8 as f32, want[i], "weight {i}");
         }
+    }
+
+    /// Two Q6_K super-blocks of pseudo-random bytes (with sane f16 scales), repacked, then decoded the
+    /// way matvec_q6_k.comp does it (same index arithmetic, unit by unit) and compared with the CPU's
+    /// dequantizer. This checks the shader's indexing on the CPU, where a mistake is easy to debug.
+    #[test]
+    fn repack_q6_k_matches_shader_indexing() {
+        let mut data = Vec::new();
+        let mut seed = 12345u32;
+        for d in [0x2e66u16, 0xa400] {
+            for _ in 0..208 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                data.push((seed >> 24) as u8);
+            }
+            data.extend_from_slice(&d.to_le_bytes());
+        }
+        let (qs, ds) = repack(&data, 210, 208);
+        assert_eq!((qs.len(), ds.len()), (416, 4));
+        let w: Vec<u32> = qs.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let dsu: Vec<u32> = ds.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut want = vec![0f32; 512];
+        dequant_row(DType::Q6_K, &data, &mut want);
+
+        let scale = |base: usize, s: usize| (w[base + 48 + s / 4] >> (8 * (s % 4))) as u8 as i8 as f32;
+        let six = |lo: u32, hi: u32| {
+            let q = (lo & 0x0f0f0f0f) | ((hi & 0x03030303) << 4);
+            [q & 0xff, (q >> 8) & 0xff, (q >> 16) & 0xff, q >> 24].map(|v| v as f32 - 32.0)
+        };
+        let mut got = vec![f32::NAN; 512];
+        for u in 0..32 {
+            // Exactly the shader's loop body for row 0, with nsb = 2.
+            let (sb, j) = (u / 16, u % 16);
+            let (n, l) = (j / 8, (j % 8) * 4);
+            let (b, base) = (sb, sb * 52);
+            let (ql0, ql1, qh) = (w[base + 16 * n + j % 8], w[base + 16 * n + j % 8 + 8], w[base + 32 + j]);
+            let d = f16_to_f32((dsu[b / 2] >> (16 * (b % 2))) as u16);
+            let first = sb * 256 + 128 * n + l;
+            let s = 8 * n + l / 16;
+            for (k, (lo, hi)) in [(ql0, qh), (ql1, qh >> 2), (ql0 >> 4, qh >> 4), (ql1 >> 4, qh >> 6)].into_iter().enumerate() {
+                for (i, q) in six(lo, hi).into_iter().enumerate() {
+                    got[first + 32 * k + i] = d * scale(base, s + 2 * k) * q;
+                }
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn grid_wraps_rows_into_a_second_dimension() {
+        assert_eq!(grid(49152, 65536), [49152, 1]);
+        assert_eq!(grid(150_000, 65536), [65536, 3]); // 196,608 slots; the shader skips the last 46,608
+        assert_eq!(grid(1001, 1000), [1000, 2]);
+    }
+
+    #[test]
+    fn queue_family_prefers_compute_only() {
+        use vk::QueueFlags as Q;
+        let intel = [Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER, Q::COMPUTE, Q::TRANSFER];
+        assert_eq!(pick_queue_family(&intel), Some(1));
+        assert_eq!(pick_queue_family(&[Q::TRANSFER, Q::GRAPHICS | Q::COMPUTE]), Some(1));
+        assert_eq!(pick_queue_family(&[Q::GRAPHICS]), None);
     }
 
     #[test]

@@ -73,10 +73,11 @@ A Q8_0 block is 34 bytes: an f16 scale and 32 int8 weights. GLSL can only load w
 copy the weights into the GPU buffer anyway, so we **repack** them on the way:
 
 ```rust,ignore
-{{#include ../../../engine/src/gpu/mod.rs:repack_q8_0}}
+{{#include ../../../engine/src/gpu/mod.rs:repack}}
 ```
 
-All the int8 weights go in one array (row `r`, weight `i` at byte `r * cols + i`, always aligned),
+For Q8_0 we call it as `repack(data, 34, 0)`: the scale is the first 2 bytes of each block. (The
+next chapter reuses it for Q6_K.) All the int8 weights go in one array (row `r`, weight `i` at byte `r * cols + i`, always aligned),
 all the scales in another. Same number of bytes as the file, so our bandwidth numbers stay honest.
 The unit test `repack_q8_0_keeps_every_weight` rebuilds every weight from the repacked arrays the
 way the shader does and compares it with the CPU's `dequant_row`.
@@ -190,7 +191,8 @@ output. (Relative error per element is meaningless for outputs that happen to be
 > .\target\release\engine gpu-test --model ..\models\smollm2-1.7b-instruct-q4_k_m.gguf
 > ```
 
-Here's one run on the author's laptop (measured; Intel Arc iGPU, Core Ultra 9 185H, 22 CPU threads):
+Here's one run on the author's laptop (measured; Intel Arc iGPU, Core Ultra 9 185H, 22 CPU threads): This run is from
+before the next chapter added timestamps and the Q6_K shader, so today's `gpu-test` prints more:
 
 ```text
 device: Intel(R) Arc(TM) Graphics
@@ -291,8 +293,9 @@ instructions, not memory. Exercise 3 fixes it.
 > [!CAUTION]
 > These timings are wall time from `vkQueueSubmit` to the fence, with the weights already uploaded.
 > They include driver and OS scheduling noise (the median and best differ by ~10%). For kernel-only
-> time, use timestamp queries (an exercise in the previous chapter). And never compare a GPU number
-> that includes upload with a CPU number that doesn't, or the other way around.
+> time, use timestamp queries: the next chapter adds them, and `gpu-test`'s output now shows both.
+> And never compare a GPU number that includes upload with a CPU number that doesn't, or the other
+> way around.
 
 > [!NOTE]
 > **What could be different**
@@ -321,7 +324,8 @@ instructions, not memory. Exercise 3 fixes it.
    all 8 `(scale, min)` pairs once per super-block into `shared` memory (or restructure so each
    invocation stays within one sub-block) and measure the GB/s again.
 4. Write `matvec_q6_k.comp` so the 1.7B model's `ffn_down` and `token_embd` matrices are covered.
-   Start from `quant::q6_k_unpack` and port it literally.
+   Start from `quant::q6_k_unpack` and port it literally. (The next chapter walks through one
+   solution; try yours first.)
 5. Remove the `barrier()` *inside* the reduction loop and run the test a few times. What happens?
    Would you trust a passing result?
 
@@ -347,5 +351,7 @@ instructions, not memory. Exercise 3 fixes it.
 
 </details>
 
-**Next:** we have one fast, verified kernel and a measured lesson about submission overhead. Next
-we design how the engine chooses between CPU and GPU without `model.rs` caring which it got.
+**Next:** we have fast, verified kernels for two formats and a measured lesson about submission
+overhead. Next we cover the third format, Q6_K, learn to time the GPU with its own clock, and run a
+whole layer's worth of mat-vecs in one go:
+[Q6_K, GPU Timestamps and One Whole Layer](q6k-and-timing.md).

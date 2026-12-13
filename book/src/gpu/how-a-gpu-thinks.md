@@ -176,12 +176,14 @@ Let's read it together, line by line, because every line matters later.
 - **Memory types 1 and 2 are `DEVICE_LOCAL | HOST_VISIBLE`.** That's the shared-memory situation in
   one line. `pick_memory_type` will choose type 1.
 - **Queue family 1 is compute-only, with 4 queues.** A *queue* is where you submit work. A
-  compute-only family hints at hardware that can run compute work alongside graphics. (Our
-  prototype simply takes the first family with `COMPUTE`, family 0. That's fine for now.)
+  compute-only family hints at hardware that can run compute work alongside graphics. Our
+  prototype prefers a compute-only family when there is one, so it uses family 1 here (see
+  `pick_queue_family`).
 - **`maxComputeWorkGroupInvocations 1024`**: a workgroup may have up to 1024 invocations. We use 64.
 - **`maxComputeWorkGroupCount 65536`**: one dispatch can have up to 65,536 workgroups along x. Our
   mat-vec uses one workgroup per output row, and the largest matrix we'll meet has 49,152 rows. It
-  fits, but notice how close that is. A 128k-vocabulary model would not.
+  fits, but notice how close that is. A 128k-vocabulary model would not, which is why our
+  mat-vec dispatches a 2-D grid (exercise 2 below, and the Q6_K chapter).
 - **`maxStorageBufferRange 1023 MiB`**: one buffer binding can cover at most ~1 GiB. Fine for any
   single matrix of a small model, not for the whole model in one buffer.
 - **`subgroupSize 32`, min/max 8/32**: Intel's hardware can run a shader 8, 16 or 32 wide, and the
@@ -264,7 +266,8 @@ first exercise.
 1. On an iGPU you'll see one heap and a type with `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`;
    that's the one picked. A discrete GPU typically shows two heaps (VRAM and system RAM), and the
    host-visible types may be in the system-RAM heap (or a small 256 MiB "BAR" window of VRAM).
-2. 65,536 rows here. Use a 2-D dispatch (`row = gl_WorkGroupID.y * 65536 + gl_WorkGroupID.x`), or
+2. 65,536 rows here. Use a 2-D dispatch (`row = gl_WorkGroupID.y * gl_NumWorkGroups.x +
+   gl_WorkGroupID.x`; that's what `gpu::grid` and our shaders do), or
    let each workgroup handle several rows. The second also cuts the number of workgroups, which
    helps small matrices.
 3. ~16 × 386 MB ≈ 6 GB/s. Part I's README calls decode compute-bound for this reason: that's far

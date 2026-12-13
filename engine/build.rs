@@ -16,7 +16,7 @@ mod shaders {
     use naga::front::glsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-    pub const NAMES: [&str; 3] = ["add", "matvec_q8_0", "matvec_q4_k"];
+    pub const NAMES: [&str; 4] = ["add", "matvec_q8_0", "matvec_q4_k", "matvec_q6_k"];
 
     // ANCHOR: compile
     pub fn compile_all() -> Result<(), String> {
