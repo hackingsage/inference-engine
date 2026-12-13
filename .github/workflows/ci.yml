@@ -43,7 +43,7 @@ jobs:
       # The GPU prototype must keep compiling. Its CPU-side unit tests run; the one test that needs a
       # real Vulkan device is #[ignore]d, and CI runners have no GPU.
       - run: cargo test --release --features vulkan
-      # Not clean on purpose: the book's {{#include}} excerpts depend on the hand-made layout.
+      # Not clean on purpose: the book's code excerpts (anchors) depend on the hand-made layout.
       # Shown in the log, never blocks the build.
       - run: cargo fmt --check
         if: runner.os == 'Linux'

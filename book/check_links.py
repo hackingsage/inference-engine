@@ -16,6 +16,7 @@ LINK = re.compile(r"\]\(([^)\s]*)\)")
 INCLUDE = re.compile(r"(?<!\\)\{\{#(?:include|rustdoc_include)\s+([^}\s]+)\s*\}\}")
 
 
+# ANCHOR: check_page
 def check_page(page: Path) -> list[str]:
     text = page.read_text(encoding="utf-8")
     errors = []
@@ -36,6 +37,7 @@ def check_page(page: Path) -> list[str]:
                 if not re.search(rf"\b{marker}:\s*{re.escape(anchor)}\b", body):
                     errors.append(f"{page.relative_to(SRC)}: {path} has no {marker}: {anchor}")
     return errors
+# ANCHOR_END: check_page
 
 
 def main() -> int:
