@@ -12,7 +12,10 @@ import (
 
 type Message struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content string `json:"content"` // JSON null (assistant turns with tool_calls) decodes to ""
+
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`   // assistant turns, see tools.go
+	ToolCallID string     `json:"tool_call_id,omitempty"` // "tool" turns: which call this is the result of
 }
 
 type chatTemplate struct {

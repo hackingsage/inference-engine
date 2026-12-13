@@ -55,6 +55,10 @@ type ChatRequest struct {
 	Seed        *uint64   `json:"seed"`
 	Stop        StopList  `json:"stop"`
 	Stream      bool      `json:"stream"`
+
+	// Native tool calling, see tools.go.
+	Tools      json.RawMessage `json:"tools"`
+	ToolChoice json.RawMessage `json:"tool_choice"` // "auto" | "none" | {"type":"function","function":{"name":...}}
 }
 
 type Usage struct {
@@ -67,6 +71,8 @@ type Usage struct {
 type Delta struct {
 	Role    string `json:"role,omitempty"`
 	Content string `json:"content,omitempty"`
+
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 }
 
 type Choice struct {
@@ -111,7 +117,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "messages must not be empty")
 		return
 	}
-	prompt, err := applyTemplate(s.tmpl, req.Messages)
+	msgs, tools, err := prepareTools(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prompt, err := applyTemplate(s.tmpl, msgs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -143,10 +154,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		TopP:        or(req.TopP, 0.9),
 		Seed:        req.Seed,
 	}
+	if tools != nil {
+		ereq.Prompt += tools.prefill
+	}
 	filter := newStopFilter(append(append([]string{}, s.tmpl.stops...), req.Stop...))
 	resp := ChatResponse{ID: newID(), Created: time.Now().Unix(), Model: s.model}
 
-	if req.Stream {
+	if tools != nil {
+		s.toolChat(w, r.Context(), arrived, ereq, filter, resp, tools, req.Stream)
+	} else if req.Stream {
 		s.streamChat(w, r.Context(), arrived, ereq, filter, resp)
 	} else {
 		s.blockingChat(w, r.Context(), arrived, ereq, filter, resp)

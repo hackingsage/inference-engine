@@ -3,8 +3,9 @@
     python -m agent.trace run.jsonl      # pretty-print a trace as a step-by-step timeline
 
 Events (every line also has "event" and "t", a Unix timestamp):
-    start  question, tools, max_steps
+    start  question, tools, max_steps, native
     step   step, messages, reply, llm_ms, usage, action, tool, args, result, tool_ms
+           (native mode: action is {"tool_calls": [...]}; calls after the first are in more_calls)
     end    answer, reason ("answer" | "max_steps" | "repetition"), steps, total_ms
 """
 
@@ -70,6 +71,9 @@ def format_trace(events: list[dict[str, Any]]) -> str:
             elif "tool" in e:
                 out.append(f"    tool:   {e['tool']}({_cut(e.get('args'))})  {e.get('tool_ms', 0):.1f} ms")
                 out.append(f"    result: {_cut(e.get('result', ''))}")
+                for c in e.get("more_calls", []):
+                    out.append(f"    tool:   {c['tool']}({_cut(c.get('args'))})  {c.get('tool_ms', 0):.1f} ms")
+                    out.append(f"    result: {_cut(c.get('result', ''))}")
             if e.get("note"):
                 out.append(f"    note:   {e['note']}")
         elif kind == "end":
