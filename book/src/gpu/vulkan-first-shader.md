@@ -147,13 +147,17 @@ ours, and they sit in the hottest loop we have.
 Read it as a sequence of questions to the driver. *Is there a Vulkan library?* (`Entry::load`).
 *Let me in* (`create_instance`; we ask for API 1.1). *What GPUs are there?* We prefer a real GPU over
 a software emulation (Linux's `llvmpipe` shows up as a CPU-type device). *Which of its queue families
-can run compute?* Then we create a `Device` with one queue from that family, a command pool, one
-command buffer, and one fence.
+can run compute?* (A compute-only one if possible: `pick_queue_family`.) Then we create a `Device`
+with one queue from that family, a command pool, one command buffer, one fence, and a small
+**query pool** for timestamps, which the Q6_K chapter uses to time the GPU's own work.
 
 Most of the length is error handling. If creating the command pool fails, the device must still be
-destroyed, and then the instance. The little `Partial` guard destroys the instance on any early
-return, and `mem::forget` disarms it once everything succeeded. It's the same idea as a `Drop`
-type, used for the few lines where we don't have a `Gpu` yet.
+destroyed, and then the instance. Two tricks keep that short. Until the device exists, the little
+`Partial` guard destroys the instance on any early return, and `mem::forget` disarms it. Right after
+that we build the `Gpu` itself with *null* handles for the pool, fence and query pool, and fill them
+in one by one. If one creation fails, `?` returns, the half-built `Gpu` is dropped, and its `Drop`
+destroys everything, skipping the null handles (Vulkan's destroy functions ignore them). It's the
+same pattern `Kernel::new` uses below.
 
 > [!WARNING]
 > **Common mistake: `unwrap()` on every Vulkan call**
@@ -207,6 +211,9 @@ Now the heart of it:
 {{#include ../../../engine/src/gpu/mod.rs:run}}
 ```
 
+(Ignore the `ts` / timestamp lines for now; the Q6_K chapter explains them. `run_seq` records a list
+of dispatches, each with its own kernel; `run` is the shortcut for "the same kernel `reps` times".)
+
 GPU work isn't a function call. You **record** commands into a command buffer (bind this pipeline,
 bind these arguments, set these push constants, dispatch N workgroups), then **submit** the whole
 buffer to a queue. `queue_submit` returns immediately; the GPU runs the commands later, in parallel
@@ -233,8 +240,8 @@ the submitted work. So no barrier is needed there, only the right order in our c
 > [!WARNING]
 > **Common mistake: reusing a command buffer that's still running**
 >
-> A command buffer can't be reset while the GPU is executing it. Our `run` always waits for the fence
-> before returning, so the next `run` can reset safely. If the wait times out (10 s), the GPU is
+> A command buffer can't be reset while the GPU is executing it. Our `run_seq` always waits for the
+> fence before returning, so the next call can reset safely. If the wait times out (10 s), the GPU is
 > *still* using it, so we `device_wait_idle` before returning the error rather than leaving a trap
 > for the next call.
 
@@ -297,8 +304,9 @@ drops them first. There's no `cleanup()` function to forget to call.
 2. Remove the `if (i < p.n)` guard and run the test. Did it fail? Should you trust that?
 3. Make `Kernel::new` fail on purpose (pass the wrong SPIR-V bytes) and confirm the error is
    propagated cleanly rather than panicking.
-4. `run` measures *wall time from submit to fence*. Vulkan also offers **timestamp queries**
-   (`timestampPeriod` in `gpu-info`) that time the GPU work alone. Add one and compare.
+4. Wall time from submit to fence includes the driver and the OS. Vulkan also offers **timestamp
+   queries** (`timestampPeriod` in `gpu-info`) that time the GPU work alone. Before reading how
+   `run_seq` does it, sketch it yourself: which Vulkan calls, and where in the command buffer?
 
 <details>
 <summary><b>Solution hints</b></summary>
@@ -315,7 +323,7 @@ drops them first. There's no `cleanup()` function to forget to call.
 4. Create a query pool of type `TIMESTAMP` with 2 queries, `cmd_reset_query_pool`, then
    `cmd_write_timestamp` before and after the dispatch, and read them with `get_query_pool_results`.
    Multiply the difference by `timestampPeriod` (52.08 ns per tick here). The difference from the
-   wall time is the submission overhead.
+   wall time is the submission overhead. `run_seq` does exactly this; the Q6_K chapter has numbers.
 
 </details>
 
