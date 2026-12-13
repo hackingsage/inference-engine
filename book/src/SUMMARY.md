@@ -49,8 +49,8 @@
 - [Vulkan From Zero: Your First Compute Shader](gpu/vulkan-first-shader.md)
 - [Matrix-Vector on the GPU](gpu/matvec.md)
 - [Q6_K, GPU Timestamps and One Whole Layer](gpu/q6k-and-timing.md)
-- [Designing the Backend Seam]()
-- [The Whole Forward Pass on the GPU]()
+- [Designing the Backend Seam](gpu/backend-seam.md)
+- [The Whole Forward Pass on the GPU](gpu/gpu-forward.md)
 
 # Part VI: Shipping
 
