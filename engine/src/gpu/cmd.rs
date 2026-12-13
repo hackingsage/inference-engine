@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use super::{Gpu, Kernel, repack_q8_0};
+use super::{Gpu, Kernel, MatVec, Timing, grid};
 use crate::gguf::{DType, Gguf, Result};
 use crate::ops::{self, Weight};
 use crate::quant::QVec;
@@ -97,79 +97,85 @@ pub fn vector_add(gpu: &Gpu, n: usize) -> Result<f32> {
     bb.write_f32(&b);
     let k = Kernel::new(gpu, super::ADD_SPV, &[&ba, &bb, &bc], 1)?;
     let groups = n.div_ceil(64) as u32; // 64 = local_size_x in add.comp
-    gpu.run(&k, groups, &[n as u32], 1)?;
+    gpu.run(&k, [groups, 1], &[n as u32], 1)?;
     let c = bc.read_f32(n);
     Ok((0..n).map(|i| (c[i] - (a[i] + b[i])).abs()).fold(0.0, f32::max))
 }
 // ANCHOR_END: vector_add
 
 /// Matrices to try, small to large. Whichever exist in the file with a supported type are tested.
-const CANDIDATES: [&str; 5] =
-    ["blk.0.attn_q.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "output.weight", "token_embd.weight"];
+const CANDIDATES: [&str; 6] = [
+    "blk.0.attn_q.weight",
+    "blk.0.attn_v.weight",
+    "blk.0.ffn_up.weight",
+    "blk.0.ffn_down.weight",
+    "output.weight",
+    "token_embd.weight",
+];
 
 pub fn test(path: &Path) -> Result<()> {
     let gpu = Gpu::new()?;
-    println!("device: {}\n", gpu.name());
+    let kind = if gpu.compute_only { "compute-only" } else { "graphics + compute" };
+    println!("device: {}, queue family {} ({kind})", gpu.name(), gpu.family);
+    println!("timestampPeriod {} ns\n", gpu.props.limits.timestamp_period);
     let n = 1_000_003; // deliberately not a multiple of 64
     let err = vector_add(&gpu, n)?;
     println!("vector add, n = {n}: max abs error {err:e}  [{}]\n", if err == 0.0 { "ok" } else { "FAIL" });
 
     let g = Gguf::open(path)?;
     for name in CANDIDATES {
-        let Some(t) = g.tensor(name) else { continue };
-        let Ok(dtype) = DType::from_ggml(t.ggml_type) else { continue };
-        if t.dims.len() != 2 {
-            continue;
-        }
-        let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
-        let w = Weight { dtype, rows, cols, row_bytes: dtype.bytes_for(cols)?, data: g.tensor_bytes(t)? };
-        match dtype {
-            DType::Q8_0 | DType::Q4_K => matvec(&gpu, name, &w)?,
+        let Some(w) = weight(&g, name)? else { continue };
+        match w.dtype {
+            DType::Q8_0 | DType::Q4_K | DType::Q6_K => matvec(&gpu, name, &w)?,
             other => println!("{name}: {other:?}, no GPU shader yet, skipped\n"),
         }
     }
-    Ok(())
+    layer(&gpu, &g, 0)
+}
+
+/// A 2-D tensor as a `Weight`, if the file has it with a type the engine knows.
+fn weight<'a>(g: &'a Gguf, name: &str) -> Result<Option<Weight<'a>>> {
+    let Some(t) = g.tensor(name) else { return Ok(None) };
+    let Ok(dtype) = DType::from_ggml(t.ggml_type) else { return Ok(None) };
+    if t.dims.len() != 2 {
+        return Ok(None);
+    }
+    let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+    Ok(Some(Weight { dtype, rows, cols, row_bytes: dtype.bytes_for(cols)?, data: g.tensor_bytes(t)? }))
+}
+
+fn ms(t: Duration) -> f64 {
+    t.as_secs_f64() * 1e3
+}
+
+/// The GPU time of a run (timestamps), or "n/a" if the queue family has none.
+fn gpu_ms(t: Option<Duration>) -> String {
+    t.map_or("n/a".into(), |t| format!("{:.3} ms", ms(t)))
 }
 
 // ANCHOR: matvec_check
 fn matvec(gpu: &Gpu, name: &str, w: &Weight) -> Result<()> {
     let (rows, cols) = (w.rows, w.cols);
     println!("{name}: {:?}, {rows} x {cols}, {:.2} MB of weights", w.dtype, w.data.len() as f64 / 1e6);
-    let lim = &gpu.props.limits;
-    if rows > lim.max_compute_work_group_count[0] as usize || w.data.len() > lim.max_storage_buffer_range as usize {
-        println!("  too big for one dispatch / one buffer on this device, skipped\n");
-        return Ok(());
-    }
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.37).sin()).collect();
 
     // Upload. On this iGPU it's a memcpy into memory the GPU reads directly.
     let mut bx = gpu.buffer(cols * 4)?;
     bx.write_f32(&x);
     let out = gpu.buffer(rows * 4)?;
-    let mut weights = Vec::new(); // keeps the weight buffers alive as long as the kernel
-    let spv = match w.dtype {
-        DType::Q8_0 => {
-            let (qs, ds) = repack_q8_0(w.data);
-            for bytes in [qs, ds] {
-                let mut b = gpu.buffer(bytes.len())?;
-                b.write(&bytes);
-                weights.push(b);
-            }
-            super::MATVEC_Q8_0_SPV
-        }
-        _ => {
-            let mut b = gpu.buffer(w.data.len())?;
-            b.write(w.data);
-            weights.push(b);
-            super::MATVEC_Q4_K_SPV
+    let mv = match MatVec::new(gpu, w, &bx, &out) {
+        Ok(mv) => mv,
+        Err(e) => {
+            println!("  skipped: {e}\n");
+            return Ok(());
         }
     };
-    let mut bufs: Vec<_> = weights.iter().collect();
-    bufs.extend([&bx, &out]);
-    let k = Kernel::new(gpu, spv, &bufs, 2)?;
-    let push = [rows as u32, cols as u32];
-    gpu.run(&k, rows as u32, &push, 1)?; // one workgroup per row
+    gpu.run_seq(&[mv.dispatch(false)])?;
     let got = out.read_f32(rows);
+    // The same work on a deliberately narrow grid (1000 workgroups wide), so the 2-D wrap-around
+    // that matrices taller than 65,536 rows need gets tested on every matrix.
+    gpu.run(&mv.kernel, grid(rows, 1000), &mv.push, 1)?;
+    let wrapped = out.read_f32(rows) == got;
 
     // Two CPU references: exact (dequantize, f64 sum) and the engine's own int8 kernels.
     let mut row = vec![0f32; cols];
@@ -185,13 +191,15 @@ fn matvec(gpu: &Gpu, name: &str, w: &Weight) -> Result<()> {
     ops::matmul(&mut engine, w, &x, &xq);
     report("vs exact f32/f64 reference", &got, &exact);
     report(&format!("vs ops::matmul ({}, int8 x)", ops::kernels().name), &got, &engine);
+    println!("  2-D grid, 1000 workgroups wide       {}", if wrapped { "identical [ok]" } else { "DIFFERENT [FAIL]" });
 
-    // Timing. Weights are already resident; we time submit -> fence only.
+    // Timing. Weights are already resident. Wall = submit -> fence; GPU = timestamp difference.
     let gbs = |t: Duration| w.data.len() as f64 / t.as_secs_f64() / 1e9;
-    let mut single: Vec<Duration> = (0..20).map(|_| gpu.run(&k, rows as u32, &push, 1)).collect::<Result<_>>()?;
-    single.sort();
+    let mut single: Vec<Timing> = (0..20).map(|_| gpu.run_seq(&[mv.dispatch(false)])).collect::<Result<_>>()?;
+    single.sort_by_key(|t| t.wall);
+    let gpu_best = single.iter().filter_map(|t| t.gpu).min();
     let reps = 20;
-    let batched = gpu.run(&k, rows as u32, &push, reps)? / reps;
+    let batched = gpu.run(&mv.kernel, mv.groups, &mv.push, reps)?;
     let cpu = (0..5)
         .map(|_| {
             let t = Instant::now();
@@ -200,13 +208,113 @@ fn matvec(gpu: &Gpu, name: &str, w: &Weight) -> Result<()> {
         })
         .min()
         .unwrap_or_default();
-    let ms = |t: Duration| t.as_secs_f64() * 1e3;
-    println!("  GPU, 1 dispatch per submit:   best {:.3} ms, median {:.3} ms -> {:.1} GB/s (best)", ms(single[0]), ms(single[10]), gbs(single[0]));
-    println!("  GPU, {reps} dispatches per submit: {:.3} ms each -> {:.1} GB/s", ms(batched), gbs(batched));
-    println!("  CPU ops::matmul, {} threads: best {:.3} ms -> {:.1} GB/s\n", rayon::current_num_threads(), ms(cpu), gbs(cpu));
+    println!(
+        "  GPU, 1 dispatch per submit:    wall best {:.3} ms, median {:.3} ms | GPU {} -> {:.1} GB/s",
+        ms(single[0].wall),
+        ms(single[10].wall),
+        gpu_ms(gpu_best),
+        gbs(gpu_best.unwrap_or(single[0].wall))
+    );
+    let each = batched.gpu.map(|t| t / reps);
+    println!(
+        "  GPU, {reps} dispatches per submit: wall {:.3} ms each           | GPU {} each -> {:.1} GB/s",
+        ms(batched.wall / reps),
+        gpu_ms(each),
+        gbs(each.unwrap_or(batched.wall / reps))
+    );
+    println!("  CPU ops::matmul, {} threads:   best {:.3} ms -> {:.1} GB/s\n", rayon::current_num_threads(), ms(cpu), gbs(cpu));
     Ok(())
 }
 // ANCHOR_END: matvec_check
+
+// ANCHOR: layer
+/// The seven mat-vecs of one transformer layer, in the order decode runs them, and whether each must
+/// wait for the ones before it: q, k, v all read the same x; o reads the attention output (after
+/// q, k, v); gate and up read the normalised residual (after o); down reads silu(gate) * up.
+const LAYER: [(&str, bool); 7] = [
+    ("attn_q", false),
+    ("attn_k", false),
+    ("attn_v", false),
+    ("attn_output", true),
+    ("ffn_gate", true),
+    ("ffn_up", false),
+    ("ffn_down", true),
+];
+
+/// Record one layer's mat-vecs into ONE command buffer (barriers where decode has a dependency),
+/// time it with timestamps, and compare with the CPU doing the same seven `ops::matmul`s.
+fn layer(gpu: &Gpu, g: &Gguf, blk: usize) -> Result<()> {
+    let mut ws = Vec::new();
+    for (name, _) in LAYER {
+        match weight(g, &format!("blk.{blk}.{name}.weight"))? {
+            Some(w) => ws.push(w),
+            None => return Ok(println!("layer {blk}: no {name} matrix, one-layer benchmark skipped")),
+        }
+    }
+    let bytes: usize = ws.iter().map(|w| w.data.len()).sum();
+    let types: Vec<String> = LAYER.iter().zip(&ws).map(|((n, _), w)| format!("{n} {:?} {}x{}", w.dtype, w.rows, w.cols)).collect();
+    println!("one layer (blk.{blk}), {:.2} MB of weights: {}", bytes as f64 / 1e6, types.join(", "));
+
+    // One x long enough for every matrix (ffn_down reads 8192); each reads its first `cols` values.
+    let max_cols = ws.iter().map(|w| w.cols).max().unwrap_or(0);
+    let x: Vec<f32> = (0..max_cols).map(|i| (i as f32 * 0.37).sin()).collect();
+    let mut bx = gpu.buffer(max_cols * 4)?;
+    bx.write_f32(&x);
+    let outs: Vec<_> = ws.iter().map(|w| gpu.buffer(w.rows * 4)).collect::<Result<_>>()?;
+    let mvs: Vec<_> = ws.iter().zip(&outs).map(|(w, o)| MatVec::new(gpu, w, &bx, o)).collect::<Result<_>>()?;
+    let steps: Vec<_> = mvs.iter().zip(LAYER).map(|(m, (_, wait))| m.dispatch(wait)).collect();
+
+    // Check every output against the CPU path, then time both.
+    gpu.run_seq(&steps)?;
+    let xqs: Vec<QVec> = ws
+        .iter()
+        .map(|w| {
+            let mut q = QVec::default();
+            q.quantize(&x[..w.cols]);
+            q
+        })
+        .collect();
+    let mut cpu_outs: Vec<Vec<f32>> = ws.iter().map(|w| vec![0f32; w.rows]).collect();
+    let cpu_layer = |cpu_outs: &mut Vec<Vec<f32>>| {
+        for ((w, xq), out) in ws.iter().zip(&xqs).zip(cpu_outs.iter_mut()) {
+            ops::matmul(out, w, &x[..w.cols], xq);
+        }
+    };
+    cpu_layer(&mut cpu_outs);
+    let worst = outs
+        .iter()
+        .zip(&cpu_outs)
+        .map(|(o, c)| {
+            let got = o.read_f32(c.len());
+            let abs = got.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            abs / c.iter().fold(0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE)
+        })
+        .fold(0.0, f32::max);
+    println!("  all 7 outputs vs ops::matmul: worst rel err {worst:.3e} (the CPU's int8 x, as above)");
+
+    let mut runs: Vec<Timing> = (0..20).map(|_| gpu.run_seq(&steps)).collect::<Result<_>>()?;
+    runs.sort_by_key(|t| t.wall);
+    let gpu_best = runs.iter().filter_map(|t| t.gpu).min();
+    let mut gpu_all: Vec<Duration> = runs.iter().filter_map(|t| t.gpu).collect();
+    gpu_all.sort();
+    let cpu = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            cpu_layer(&mut cpu_outs);
+            t.elapsed()
+        })
+        .min()
+        .unwrap_or_default();
+    let gbs = |t: Duration| bytes as f64 / t.as_secs_f64() / 1e9;
+    println!("  GPU, 7 dispatches + 3 barriers in one submit (20 submits):");
+    println!("    wall (submit -> fence): best {:.3} ms, median {:.3} ms", ms(runs[0].wall), ms(runs[10].wall));
+    if let Some(best) = gpu_best {
+        println!("    GPU time (timestamps):  best {:.3} ms, median {:.3} ms -> {:.1} GB/s", ms(best), ms(gpu_all[gpu_all.len() / 2]), gbs(best));
+    }
+    println!("  CPU, the same 7 ops::matmul, {} threads: best {:.3} ms -> {:.1} GB/s", rayon::current_num_threads(), ms(cpu), gbs(cpu));
+    Ok(())
+}
+// ANCHOR_END: layer
 
 /// Max abs error, and that error relative to the largest |reference| value (per-element relative
 /// error is meaningless for outputs near zero).

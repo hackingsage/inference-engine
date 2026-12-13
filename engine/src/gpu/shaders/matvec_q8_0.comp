@@ -19,7 +19,7 @@ shared float partial[64];
 
 // ANCHOR: q8_main
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;  // 2-D grid: see gpu::grid
     uint tid = gl_LocalInvocationID.x;
     if (row >= p.rows) { return; }      // same for the whole workgroup, so barrier() below is safe
     uint n4 = p.cols / 4;               // uints per row = groups of 4 weights

@@ -34,7 +34,7 @@ vec2 scale_min(uint base, uint j) {
 
 // ANCHOR: q4k_main
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;  // 2-D grid: see gpu::grid
     uint tid = gl_LocalInvocationID.x;
     if (row >= p.rows) { return; }
     uint nsb = p.cols / 256u;           // super-blocks per row

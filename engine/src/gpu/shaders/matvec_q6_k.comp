@@ -1,0 +1,78 @@
+#version 450
+// out = W @ x for Q6_K weights. A Q6_K super-block is 210 bytes (52.5 uints), so most blocks start
+// mid-uint. gpu::repack splits it on upload, like Q8_0, into two arrays:
+//   w : the first 208 bytes of every super-block = 52 uints each, always aligned:
+//         uints  0..32: ql, 128 bytes, the low 4 bits of each weight
+//         uints 32..48: qh,  64 bytes, the high 2 bits
+//         uints 48..52: 16 signed 8-bit sub-block scales
+//   ds: the f16 super-block scales d, 2 per uint
+// One workgroup computes one output row. x stays f32.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer D { uint ds[]; };
+layout(std430, set = 0, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, set = 0, binding = 3) buffer O { float o[]; };
+
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+shared float partial[64];
+
+// ANCHOR: q6k_helpers
+// Signed scale s (0..15) of the super-block starting at uint `base`: sign-extend one byte.
+float scale(uint base, uint s) {
+    uint word = w[base + 48u + s / 4u];
+    return float(int(word << (24u - 8u * (s % 4u))) >> 24);
+}
+
+// Four weights (q - 32): low 4 bits from the low nibbles of `lo`'s bytes, high 2 bits from bits
+// 0..1 of `hi`'s bytes. The callers pre-shift lo and hi so the wanted bits sit there.
+vec4 six(uint lo, uint hi) {
+    uint q = (lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4);
+    return vec4(q & 0xffu, (q >> 8) & 0xffu, (q >> 16) & 0xffu, q >> 24) - 32.0;
+}
+// ANCHOR_END: q6k_helpers
+
+// ANCHOR: q6k_main
+void main() {
+    // A 2-D grid of workgroups (gpu::grid), so a matrix may have more rows than one dimension allows.
+    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= p.rows) { return; }      // same for the whole workgroup, so barrier() below is safe
+    uint nsb = p.cols / 256u;           // super-blocks per row
+    uint units = nsb * 16u;             // one unit = one uint of qh = 16 weights
+
+    float acc = 0.0;
+    for (uint u = tid; u < units; u += 64u) {
+        uint sb = u / 16u;              // which super-block
+        uint j = u % 16u;               // which of its 16 qh uints
+        uint n = j / 8u;                // which 128-weight half (the `n` of quant::q6_k_unpack)
+        uint l = (j % 8u) * 4u;         // its first `l`: this unit covers l..l+4
+        uint b = row * nsb + sb;
+        uint base = b * 52u;
+
+        uint ql0 = w[base + 16u * n + j % 8u];  // ql[64n + l ..]
+        uint ql1 = w[base + 16u * n + j % 8u + 8u];  // ql[64n + l + 32 ..]
+        uint qh = w[base + 32u + j];            // qh[32n + l ..]
+        vec2 dd = unpackHalf2x16(ds[b / 2u]);
+        float d = (b % 2u == 0u) ? dd.x : dd.y;
+
+        // q6_k_unpack writes weight 128n + l + 32k for k = 0..3; scale group = that / 16.
+        uint xi = (sb * 256u + 128u * n + l) / 4u;
+        uint s = 8u * n + l / 16u;
+        acc += d * (scale(base, s)      * dot(six(ql0, qh), x[xi])
+                  + scale(base, s + 2u) * dot(six(ql1, qh >> 2), x[xi + 8u])
+                  + scale(base, s + 4u) * dot(six(ql0 >> 4, qh >> 4), x[xi + 16u])
+                  + scale(base, s + 6u) * dot(six(ql1 >> 4, qh >> 6), x[xi + 24u]));
+    }
+
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (tid < s) { partial[tid] += partial[tid + s]; }
+        barrier();
+    }
+    if (tid == 0u) { o[row] = partial[0]; }
+}
+// ANCHOR_END: q6k_main
