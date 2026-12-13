@@ -118,6 +118,15 @@ impl Tokenizer {
         })
     }
 
+    pub fn vocab_len(&self) -> usize {
+        self.vocab.len()
+    }
+
+    /// Control or user-defined token (chat markers like <|im_end|>): never part of normal text.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.is_control.get(id as usize) == Some(&true) || self.special.iter().any(|&(_, s)| s == id)
+    }
+
     pub fn token_text(&self, id: u32) -> &str {
         self.vocab.get(id as usize).map(String::as_str).unwrap_or("")
     }

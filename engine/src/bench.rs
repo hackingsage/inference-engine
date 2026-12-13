@@ -39,7 +39,7 @@ pub fn run(model: &Model, tok: &Tokenizer, state: &mut State, n_decode: usize) -
 
     // A ~200-token prompt so prefill has something to chew on.
     let prompt = "The history of computing is a story of abstraction. ".repeat(20);
-    let params = GenParams { max_tokens: n_decode, temperature: 0.0, top_p: 1.0, seed: 1 };
+    let params = GenParams { max_tokens: n_decode, temperature: 0.0, top_p: 1.0, seed: 1, json: false };
     state.tokens.clear(); // no prefix reuse: measure real prefill
     let s = generate(model, tok, state, &prompt, &params, |_| true)?;
     let decode = s.decode_tok_per_s();

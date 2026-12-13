@@ -36,6 +36,9 @@ struct Request {
     top_p: f32,
     #[serde(default)]
     seed: Option<u64>,
+    /// Constrain the output to a single JSON object (constrained decoding).
+    #[serde(default)]
+    json: bool,
 }
 fn default_max_tokens() -> usize {
     256
@@ -98,6 +101,7 @@ fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<schedu
         temperature: req.temperature.clamp(0.0, 5.0),
         top_p: req.top_p.clamp(0.0, 1.0),
         seed: req.seed.unwrap_or_else(|| std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.as_nanos() as u64)),
+        json: req.json,
     };
     let (events, rx) = mpsc::channel();
     // Tokenizing here, on the connection's thread, keeps that work off the scheduler's critical path.

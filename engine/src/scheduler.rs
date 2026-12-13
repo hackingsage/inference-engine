@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::batch::Item;
 use crate::generate::{GenParams, Sampler, Stats};
+use crate::json::TokenTable;
 use crate::kv::{BLOCK, PagedKv, chain_hash};
 use crate::model::Model;
 use crate::tokenizer::{Tokenizer, Utf8Stream};
@@ -170,6 +171,7 @@ impl Seq {
 /// The scheduler loop. Runs until every sender of `rx` is gone.
 pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Request>, cfg: &Config) {
     let vocab = model.cfg.vocab_size;
+    let table = TokenTable::new(tok); // token bytes for JSON-constrained requests, decoded once
     let mut waiting: VecDeque<Request> = VecDeque::new();
     let mut running: Vec<Seq> = Vec::new();
     loop {
@@ -236,7 +238,8 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
             s.computed += k;
             s.register_full_blocks(kv);
             if s.computed == s.tokens.len() {
-                let next = s.sampler.sample(rows.next().expect("one logits row per finished item"));
+                let row = rows.next().expect("one logits row per finished item");
+                let next = s.sampler.sample_constrained(row, Some(&table), &tok.eog);
                 if let Some(reason) = s.accept(next, tok) {
                     finished.push((i, reason));
                 }
@@ -272,7 +275,7 @@ mod tests {
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n");
         let prompts = [chat("Name a color."), chat("What is 2+2?"), chat(&"Tell me about the sea. ".repeat(8)), chat("Name a color.")];
-        let params = GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, seed: 1 };
+        let params = GenParams { max_tokens: 24, temperature: 0.0, top_p: 1.0, seed: 1, json: false };
 
         let want: Vec<String> = prompts
             .iter()

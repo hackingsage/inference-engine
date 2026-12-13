@@ -8,13 +8,14 @@
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
-//! Common options: --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
+//! Common options: --json true (constrain output to one JSON object)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
 mod batch;
 mod bench;
 mod generate;
 mod kv;
 mod gguf;
+mod json;
 #[cfg(feature = "vulkan")]
 mod gpu;
 mod model;
@@ -135,6 +136,7 @@ fn run() -> Result<()> {
                 temperature: args.num("temperature", 0.7)?,
                 top_p: args.num("top-p", 0.9)?,
                 seed: args.num("seed", 42)?,
+                json: args.get("json") == Some("true"),
             };
             let stats = generate::generate(&model, &tok, &mut state, args.req("prompt")?, &params, |t| {
                 print!("{t}");

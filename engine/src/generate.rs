@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::gguf::Result;
+use crate::json::{JsonState, TokenTable};
 use crate::model::{Model, State};
 use crate::ops::softmax;
 use crate::tokenizer::{Tokenizer, Utf8Stream};
@@ -15,6 +16,8 @@ pub struct GenParams {
     /// Nucleus sampling: sample only from the smallest set of tokens whose probabilities sum to top_p.
     pub top_p: f32,
     pub seed: u64,
+    /// Constrain the output to one JSON object (Part IV, "Constrained Decoding").
+    pub json: bool,
 }
 
 /// xorshift64*: tiny, fast, deterministic for a given seed. Not cryptographic, and doesn't need to be.
@@ -22,13 +25,30 @@ pub struct Sampler {
     temperature: f32,
     top_p: f32,
     state: u64,
+    /// Where we are in the JSON grammar, if this request is JSON-constrained.
+    json: Option<JsonState>,
 }
 
 // ANCHOR: sampler
 impl Sampler {
     pub fn new(p: &GenParams) -> Sampler {
-        Sampler { temperature: p.temperature, top_p: p.top_p, state: p.seed.max(1) }
+        Sampler { temperature: p.temperature, top_p: p.top_p, state: p.seed.max(1), json: p.json.then(JsonState::default) }
     }
+
+    // ANCHOR: sample_constrained
+    /// Sample, honouring the JSON constraint if there is one: mask tokens that would break the
+    /// grammar, sample from what's left, then advance the grammar state by the chosen token.
+    pub fn sample_constrained(&mut self, logits: &mut [f32], table: Option<&TokenTable>, eog: &[u32]) -> u32 {
+        let (Some(state), Some(table)) = (self.json, table) else { return self.sample(logits) };
+        table.mask(state, eog, logits);
+        let next = self.sample(logits);
+        if !eog.contains(&next) {
+            // (End-of-generation ends the request; its bytes are the marker's text, not JSON.)
+            self.json = Some(state.after(table.bytes(next)).expect("the mask only allows valid tokens"));
+        }
+        next
+    }
+    // ANCHOR_END: sample_constrained
 
     fn next_f32(&mut self) -> f32 {
         self.state ^= self.state >> 12;
@@ -129,12 +149,13 @@ pub fn generate(
     let mut stats = Stats { prompt_tokens: prompt_ids.len(), cached_tokens: reuse, ..Default::default() };
     let mut sampler = Sampler::new(params);
     let mut utf8 = Utf8Stream::default();
+    let table = params.json.then(|| TokenTable::new(tok));
 
     // Prefill: all new prompt tokens in batched chunks (Part II). The token-at-a-time version
     // this replaced was `for pos in reuse..len { model.forward(state, prompt_ids[pos], pos) }`.
     let t0 = Instant::now();
     let logits = model.forward_prefill(state, &prompt_ids[reuse..], reuse);
-    let mut next = sampler.sample(logits);
+    let mut next = sampler.sample_constrained(logits, table.as_ref(), &tok.eog);
     state.tokens.extend_from_slice(&prompt_ids[reuse..]);
     stats.prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -156,7 +177,7 @@ pub fn generate(
             break;
         }
         let logits = model.forward(state, next, pos);
-        let sampled = sampler.sample(logits);
+        let sampled = sampler.sample_constrained(logits, table.as_ref(), &tok.eog);
         state.tokens.push(next);
         next = sampled;
     }
@@ -170,7 +191,7 @@ mod tests {
     use super::*;
 
     fn params(temperature: f32, top_p: f32, seed: u64) -> GenParams {
-        GenParams { max_tokens: 1, temperature, top_p, seed }
+        GenParams { max_tokens: 1, temperature, top_p, seed, json: false }
     }
 
     #[test]
@@ -197,5 +218,46 @@ mod tests {
         // P(token 1) = 3/4.
         let ones = draw(42).iter().filter(|&&t| t == 1).count() as f32 / 2000.0;
         assert!((ones - 0.75).abs() < 0.05, "{ones}");
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::model::State;
+
+    /// With the JSON constraint, every output is a valid JSON prefix and every finished output parses.
+    /// What the constraint does NOT promise is sense or termination: at temperature 1.5 most runs ramble
+    /// inside strings until max_tokens. (Uses the real model if downloaded; skips otherwise.)
+    #[test]
+    fn constrained_output_always_parses() {
+        let path = std::path::Path::new("../models/smollm2-360m-instruct-q8_0.gguf");
+        if !path.exists() {
+            eprintln!("skipping: {} not found", path.display());
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let model = Model::load(&g).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let prompt = "<|im_start|>user\nWhat is 6 times 7? Reply as JSON.<|im_end|>\n<|im_start|>assistant\n";
+        let mut finished = 0;
+        for seed in 1..=8 {
+            let params = GenParams { max_tokens: 80, temperature: 1.0, top_p: 1.0, seed, json: true };
+            let mut state = State::new(&model.cfg, 256);
+            let mut out = String::new();
+            let stats = generate(&model, &tok, &mut state, prompt, &params, |t| {
+                out.push_str(t);
+                true
+            })
+            .unwrap();
+            // Every output, finished or cut off by max_tokens, is a valid JSON prefix by construction.
+            assert!(crate::json::JsonState::default().after(out.as_bytes()).is_some(), "seed {seed}: {out:?}");
+            if stats.finish_reason == "stop" {
+                finished += 1;
+                serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|e| panic!("seed {seed}: {e}: {out:?}"));
+            }
+        }
+        assert!(finished >= 1, "no run finished within 80 tokens: the test checked nothing");
     }
 }
