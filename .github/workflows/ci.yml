@@ -1,0 +1,90 @@
+# Every push and pull request: build and test all three programs, and build the book.
+# No models are downloaded here: tests that need a real model print "skipping" and pass.
+# Explained in the book, "CI and Publishing" (book/src/ship/ci.md).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency: # a new push to the same branch cancels the run it makes obsolete
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # engine/.cargo/config.toml compiles with target-cpu=native. That's fine here because the same
+      # runner builds and runs the tests, but runners differ in CPU, so we must not restore compiled
+      # artifacts from another runner: cache downloaded crates only, never target/.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          cache-targets: "false"
+      - run: cargo build --release
+      - run: cargo test --release
+      # The GPU prototype must keep compiling. Its CPU-side unit tests run; the one test that needs a
+      # real Vulkan device is #[ignore]d, and CI runners have no GPU.
+      - run: cargo test --release --features vulkan
+      # Not clean on purpose: the book's {{#include}} excerpts depend on the hand-made layout.
+      # Shown in the log, never blocks the build.
+      - run: cargo fmt --check
+        if: runner.os == 'Linux'
+        continue-on-error: true
+
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache: false # standard library only: no go.sum, nothing to cache
+      - run: go vet ./...
+      - run: go test -race ./... # -race needs cgo; ubuntu runners ship gcc
+
+  python:
+    name: Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"] # the oldest version the README promises, and the newest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s agent/tests -t . -v
+
+  book:
+    name: Book
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cargo-bins/cargo-binstall@main
+      # Prebuilt binaries, pinned to the versions the book was written with (seconds, not minutes).
+      - run: cargo binstall --no-confirm mdbook@0.5.4 mdbook-mermaid@0.17.1
+      - run: python book/check_links.py
+      - run: mdbook build book
