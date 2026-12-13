@@ -46,11 +46,12 @@ def check(answer: str | None, spec: dict[str, Any]) -> bool:
 
 # ANCHOR: run_one
 def run_task(task: dict[str, Any], llm: Callable, tools: dict[str, Tool], trace_path: Path,
-             max_steps: int = 8) -> dict[str, Any]:
+             max_steps: int = 8, native: bool = False) -> dict[str, Any]:
     trace_path.unlink(missing_ok=True)  # one run per file, so the numbers below are this run's only
     t = time.perf_counter()
     try:
-        answer, error = run_agent(task["question"], llm, tools, max_steps, log=lambda _: None, trace=trace_path), None
+        answer, error = run_agent(task["question"], llm, tools, max_steps, log=lambda _: None, trace=trace_path,
+                                  native=native), None
     except Exception as e:  # noqa: BLE001 - one broken task (server down, timeout) must not end the whole eval
         answer, error = None, f"{type(e).__name__}: {e}"
     latency_ms = (time.perf_counter() - t) * 1000
@@ -64,7 +65,7 @@ def run_task(task: dict[str, Any], llm: Callable, tools: dict[str, Tool], trace_
         "answer": answer,
         "reason": error or end.get("reason", "error"),
         "steps": len(steps),
-        "tools_used": [s["tool"] for s in steps if "tool" in s],
+        "tools_used": [c["tool"] for s in steps if "tool" in s for c in [s, *s.get("more_calls", [])]],
         "latency_ms": round(latency_ms, 1),
         "tokens": sum(u.get("total_tokens", 0) for u in usages) if usages else None,
         "trace": str(trace_path),
@@ -87,12 +88,13 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def run_evals(tasks: list[dict[str, Any]], llm: Callable, tools: dict[str, Tool], trace_dir: Path,
-              repeat: int = 1, max_steps: int = 8, log: Callable[[str], None] = print) -> dict[str, Any]:
+              repeat: int = 1, max_steps: int = 8, log: Callable[[str], None] = print,
+              native: bool = False) -> dict[str, Any]:
     trace_dir.mkdir(parents=True, exist_ok=True)
     results = []
     for task in tasks:
         for i in range(repeat):
-            r = run_task(task, llm, tools, trace_dir / f"{task['id']}.{i}.jsonl", max_steps)
+            r = run_task(task, llm, tools, trace_dir / f"{task['id']}.{i}.jsonl", max_steps, native)
             r["repeat"] = i
             results.append(r)
             tokens = "-" if r["tokens"] is None else r["tokens"]

@@ -23,13 +23,18 @@ class ChatClient:
         self.timeout = timeout  # CPU inference is slow; a long timeout is deliberate
         self.last_usage: dict | None = None
 
-    def __call__(self, messages: list[Message]) -> str:
-        body = json.dumps({
+    def __call__(self, messages: list[dict], tools: list[dict] | None = None) -> str | dict:
+        """Without tools: the reply text. With tools (native tool calling): the whole assistant
+        message, {"content": ..., "tool_calls": [...]}, so the caller can see the calls."""
+        payload = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-        }).encode()
+        }
+        if tools is not None:
+            payload["tools"] = tools
+        body = json.dumps(payload).encode()
         req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -37,4 +42,5 @@ class ChatClient:
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"LLM server returned {e.code}: {e.read().decode(errors='replace')}") from e
         self.last_usage = data.get("usage")  # {"prompt_tokens", "completion_tokens", "total_tokens"} if the server sends it
-        return data["choices"][0]["message"]["content"]
+        message = data["choices"][0]["message"]
+        return message if tools is not None else message["content"]
