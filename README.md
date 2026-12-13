@@ -62,7 +62,7 @@ curl.exe -N http://127.0.0.1:8080/v1/chat/completions -d '{\"stream\":true,\"mes
 .\engine\target\release\engine bench --model models\smollm2-1.7b-instruct-q4_k_m.gguf   # roofline + prefill/decode speed
 $env:IE_KERNELS="float"   # or scalar | avx2 | vnni: compare kernel generations (see book Part II)
 cd server; go run ./cmd/loadgen -url http://127.0.0.1:8080/v1/chat/completions -concurrency 4 -requests 20   # TTFT / latency percentiles
-python -m agent.evals --url http://127.0.0.1:8080/v1          # 20-task agent eval suite
+python -m agent.evals --url http://127.0.0.1:8080/v1          # 20-task agent eval suite (add --native-tools for OpenAI-style tool calls)
 python -m agent "Read notes.txt" --workspace agent\evals\workspace --trace run.jsonl; python -m agent.trace run.jsonl
 python -m agent "Count the words in: hello big world" --mcp "python agent/examples/mcp_echo_server.py"   # MCP tools
 ```

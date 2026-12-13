@@ -39,8 +39,8 @@
 - [The Agent Loop](agents/agent-loop.md)
 - [Tools and Security](agents/tools-security.md)
 - [Constrained Decoding]()
-- [Native Tool Calling]()
 - [Evals and Tracing](agents/evals-tracing.md)
+- [Native Tool Calling](agents/native-tools.md)
 - [MCP: Tools From Anywhere](agents/mcp.md)
 
 # Part V: The GPU (Vulkan)
