@@ -88,3 +88,32 @@ class LoopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClientTests(unittest.TestCase):
+    def test_json_mode_sends_response_format(self):
+        import json as _json
+        from unittest import mock
+        from agent.llm import ChatClient
+
+        sent = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "{}"}}]}'
+
+        def fake_urlopen(req, timeout):
+            sent.append(_json.loads(req.data))
+            return Resp()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            ChatClient(json_mode=True)([{"role": "user", "content": "hi"}])
+            ChatClient(json_mode=True)([{"role": "user", "content": "hi"}], tools=[])
+        self.assertEqual(sent[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", sent[1])  # native tools and JSON mode don't mix

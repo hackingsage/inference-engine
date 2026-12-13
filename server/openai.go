@@ -59,6 +59,11 @@ type ChatRequest struct {
 	// Native tool calling, see tools.go.
 	Tools      json.RawMessage `json:"tools"`
 	ToolChoice json.RawMessage `json:"tool_choice"` // "auto" | "none" | {"type":"function","function":{"name":...}}
+
+	// {"type": "json_object"} turns on the engine's constrained decoding: the reply is one JSON object.
+	ResponseFormat *struct {
+		Type string `json:"type"`
+	} `json:"response_format"`
 }
 
 type Usage struct {
@@ -128,6 +133,21 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	jsonMode := false
+	if rf := req.ResponseFormat; rf != nil {
+		switch rf.Type {
+		case "", "text":
+		case "json_object":
+			jsonMode = true
+		default: // e.g. "json_schema": needs a schema-to-grammar compiler we don't have
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("response_format type %q not supported (use text or json_object)", rf.Type))
+			return
+		}
+	}
+	if jsonMode && tools != nil {
+		writeError(w, http.StatusBadRequest, "response_format json_object cannot be combined with tools")
+		return
+	}
 	maxTokens := or(req.MaxTokens, s.maxToken)
 	if maxTokens < 1 || maxTokens > s.maxToken {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("max_tokens must be in [1, %d]", s.maxToken))
@@ -154,6 +174,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		Temperature: or(req.Temperature, 0.7),
 		TopP:        or(req.TopP, 0.9),
 		Seed:        req.Seed,
+		JSON:        jsonMode,
 	}
 	if tools != nil {
 		ereq.Prompt += tools.prefill

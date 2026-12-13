@@ -1,4 +1,4 @@
-"""python -m agent.evals [--url URL] [--model NAME] [--repeat N] [--native-tools] [--out report.json]"""
+"""python -m agent.evals [--url URL] [--model NAME] [--repeat N] [--native-tools | --constrained] [--out report.json]"""
 
 import argparse
 import json
@@ -18,6 +18,8 @@ def main() -> int:
     p.add_argument("--tasks", default=str(TASKS))
     p.add_argument("--only", help="comma-separated task ids to run")
     p.add_argument("--max-steps", type=int, default=8)
+    p.add_argument("--constrained", action="store_true",
+                   help="JSON-constrained decoding for the text-JSON agent (response_format json_object)")
     p.add_argument("--native-tools", action="store_true",
                    help="use the server's OpenAI tool calling instead of JSON actions in the text")
     p.add_argument("--out", default="eval-report.json")
@@ -27,13 +29,13 @@ def main() -> int:
     tasks = load_tasks(a.tasks)
     if a.only:
         tasks = [t for t in tasks if t["id"] in a.only.split(",")]
-    report = run_evals(tasks, ChatClient(a.url, model=a.model), default_tools(WORKSPACE), Path(a.trace_dir),
+    report = run_evals(tasks, ChatClient(a.url, model=a.model, json_mode=a.constrained), default_tools(WORKSPACE), Path(a.trace_dir),
                        a.repeat, a.max_steps, native=a.native_tools)
     s = report["summary"]
     tokens = "n/a" if s["mean_tokens"] is None else f"{s['mean_tokens']:.0f}"
     print(f"\n{s['passed']}/{s['runs']} passed ({s['success_rate']:.0%})  mean steps {s['mean_steps']:.2f}  "
           f"mean latency {s['mean_latency_ms']:.0f} ms  mean tokens {tokens}")
-    Path(a.out).write_text(json.dumps({"url": a.url, "model": a.model, "native_tools": a.native_tools, **report}, indent=2), encoding="utf-8")
+    Path(a.out).write_text(json.dumps({"url": a.url, "model": a.model, "native_tools": a.native_tools, "constrained": a.constrained, **report}, indent=2), encoding="utf-8")
     print(f"report: {a.out}   traces: {a.trace_dir}/")
     return 0 if s["passed"] == s["runs"] else 1
 

@@ -15,13 +15,16 @@ Message = dict[str, str]
 
 class ChatClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8080/v1", model: str = "local",
-                 temperature: float = 0.2, max_tokens: int = 512, timeout: float = 600):
+                 temperature: float = 0.2, max_tokens: int = 512, timeout: float = 600,
+                 json_mode: bool = False):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.temperature = temperature  # low: agents need consistent formatting more than creativity
         self.max_tokens = max_tokens
         self.timeout = timeout  # CPU inference is slow; a long timeout is deliberate
         self.last_usage: dict | None = None
+        # Constrained decoding: the server can only produce one JSON object (text-JSON agent mode).
+        self.json_mode = json_mode
 
     def __call__(self, messages: list[dict], tools: list[dict] | None = None) -> str | dict:
         """Without tools: the reply text. With tools (native tool calling): the whole assistant
@@ -34,6 +37,8 @@ class ChatClient:
         }
         if tools is not None:
             payload["tools"] = tools
+        elif self.json_mode:
+            payload["response_format"] = {"type": "json_object"}
         body = json.dumps(payload).encode()
         req = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
         try:

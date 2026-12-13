@@ -17,6 +17,7 @@ type EngineRequest struct {
 	Temperature float64 `json:"temperature"`
 	TopP        float64 `json:"top_p"`
 	Seed        *uint64 `json:"seed,omitempty"`
+	JSON        bool    `json:"json,omitempty"` // constrain the output to one JSON object
 }
 
 type EngineEvent struct {

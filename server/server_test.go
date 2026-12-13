@@ -137,3 +137,42 @@ func TestStopFilterKeepsUTF8Whole(t *testing.T) {
 		t.Fatalf("got %q", out.String())
 	}
 }
+
+// response_format json_object must reach the engine as "json": true; unsupported formats are a 400.
+func TestResponseFormatJSON(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan EngineRequest, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		var r EngineRequest
+		json.Unmarshal([]byte(line), &r)
+		got <- r
+		fmt.Fprintln(conn, `{"token":"{}"}`)
+		fmt.Fprintln(conn, `{"done":true,"finish_reason":"stop","prompt_tokens":3,"completion_tokens":1}`)
+	}()
+	s := &Server{engine: &EngineClient{Addr: ln.Addr().String()}, gate: NewGate(1, 4), tmpl: templates["chatml"], model: "test", maxToken: 64}
+
+	if rec := post(s, `{"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"hi"}]}`); rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if r := <-got; !r.JSON {
+		t.Fatal("engine request did not have json: true")
+	}
+	for _, body := range []string{
+		`{"response_format":{"type":"json_schema"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"response_format":{"type":"json_object"},"tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		if rec := post(s, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("status %d for %s", rec.Code, body)
+		}
+	}
+}
