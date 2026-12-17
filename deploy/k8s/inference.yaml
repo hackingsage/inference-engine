@@ -66,6 +66,7 @@ spec:
             # throttling, which shows up as random multi-millisecond stalls in every token.
             requests: { cpu: "4", memory: 3Gi }
             limits: { memory: 4Gi } # model (mmap) + KV pool + headroom; adjust with KV_MB
+          # ANCHOR: probes
           # Loading a model takes seconds to minutes; /healthz only answers once the scheduler runs.
           startupProbe:
             httpGet: { path: /healthz, port: metrics }
@@ -78,6 +79,7 @@ spec:
             failureThreshold: 3
           lifecycle:
             preStop: { sleep: { seconds: 40 } }
+          # ANCHOR_END: probes
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

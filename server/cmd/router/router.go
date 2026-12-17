@@ -177,7 +177,7 @@ func (rt *Router) pick(key string) (*backend, string) {
 		}
 		h := fnv.New64a()
 		io.WriteString(h, key+"\x00"+b.url)
-		if s := h.Sum64(); best == nil || s > bestScore {
+		if s := mix(h.Sum64()); best == nil || s > bestScore {
 			best, bestScore = b, s
 		}
 	}
@@ -193,6 +193,17 @@ func (rt *Router) pick(key string) (*backend, string) {
 }
 
 // ANCHOR_END: pick
+
+// mix is MurmurHash3's 64-bit finalizer. FNV alone barely changes its high bits when only the last
+// bytes differ (backend URLs that differ only in the port), so one replica could win almost every
+// key. Mixing spreads every input bit over the whole output.
+func mix(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	return x ^ x>>33
+}
 
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {

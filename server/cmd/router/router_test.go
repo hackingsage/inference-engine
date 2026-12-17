@@ -160,3 +160,22 @@ func TestDeadReplicaIsMarkedDownOnProxyError(t *testing.T) {
 		t.Fatalf("second request: %d, want 503 (replica marked down)", code)
 	}
 }
+
+// Keys must spread evenly even when replica URLs differ only in one character.
+func TestRendezvousSpreadsEvenly(t *testing.T) {
+	rt := NewRouter(2, 8)
+	rt.SetBackends([]string{"http://127.0.0.1:60449", "http://127.0.0.1:60450", "http://127.0.0.1:60451"})
+	for _, b := range rt.list() {
+		b.healthy.Store(true)
+	}
+	count := map[string]int{}
+	for i := range 3000 {
+		b, _ := rt.pick(routingKey([]byte(chat(fmt.Sprint("user", i), 1)), "", 2))
+		count[b.url]++
+	}
+	for u, n := range count {
+		if n < 800 || n > 1200 { // expected 1000 each; this band is > 10 standard deviations wide
+			t.Errorf("%s got %d of 3000 keys: %v", u, n, count)
+		}
+	}
+}

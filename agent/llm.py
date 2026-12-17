@@ -47,8 +47,10 @@ class ChatClient:
         elif self.json_mode:
             payload["response_format"] = {"type": "json_object"}
         body = json.dumps(payload).encode()
+        # ANCHOR: traceparent
         span_id, start = secrets.token_hex(8), time.time_ns()
         headers = {"Content-Type": "application/json", "traceparent": f"00-{self.trace_id}-{span_id}-01"}
+        # ANCHOR_END: traceparent
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url, data=body, headers=headers)
