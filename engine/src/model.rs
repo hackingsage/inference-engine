@@ -185,10 +185,11 @@ impl<'a> Model<'a> {
             self.rope(&mut s.key_cache[cache_off..cache_off + kv_dim], pos);
 
             // Each head attends over all cached positions 0..=pos. Heads are independent -> parallel.
+            let t_att = ops::prof::time(ops::prof::ATTENTION);
             let layer_k = &s.key_cache[l * s.ctx * kv_dim..];
             let layer_v = &s.value_cache[l * s.ctx * kv_dim..];
             let q = &s.q;
-            s.xb2.par_chunks_mut(hd).zip(s.att.par_chunks_mut(s.ctx)).enumerate().for_each(|(h, (out, att))| {
+            crate::threadpool::for_each_chunk2(&mut s.xb2, hd, &mut s.att, s.ctx, |h, out, att| {
                 let qh = &q[h * hd..(h + 1) * hd];
                 let kv_off = (h / kv_mul) * hd;
                 for t in 0..=pos {
@@ -203,6 +204,7 @@ impl<'a> Model<'a> {
                     out.iter_mut().zip(v).for_each(|(o, vv)| *o += a * vv);
                 }
             });
+            drop(t_att);
             s.xq.quantize(&s.xb2);
             matmul(&mut s.xb, &layer.wo, &s.xb2, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d); // residual connection

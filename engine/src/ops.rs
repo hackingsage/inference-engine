@@ -11,6 +11,7 @@ use crate::gguf::DType;
 use std::sync::OnceLock;
 
 use crate::quant::{self, QK_K, QRef, QVec, le16};
+use crate::threadpool::{self, SharedMut};
 #[cfg(target_arch = "x86_64")]
 use crate::simd;
 
@@ -286,6 +287,41 @@ pub fn kernels() -> &'static Kernels {
 }
 // ANCHOR_END: kernels
 
+
+// ANCHOR: prof
+/// Opt-in wall-clock breakdown by op (`engine bench --profile 1`). Each timed region adds its
+/// elapsed time to a global counter; everything untimed is "other" (norms, RoPE, residuals, glue).
+/// Timing the *caller's* wall time, not per-thread CPU time, is what answers "where does a token go?".
+pub mod prof {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const MATMUL: usize = 0;
+    pub const ATTENTION: usize = 1;
+    pub const QUANTIZE: usize = 2;
+    pub const NAMES: [&str; 3] = ["matmul", "attention", "quantize"];
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    static NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Starts a timer for one op; it stops when dropped. Costs one atomic load when profiling is off.
+    pub fn time(op: usize) -> Timer {
+        Timer(op, ON.load(Relaxed).then(Instant::now))
+    }
+    pub struct Timer(usize, Option<Instant>);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if let Some(t) = self.1 {
+                NS[self.0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+    /// Read and reset the counters (nanoseconds per op).
+    pub fn take() -> [u64; 3] {
+        std::array::from_fn(|i| NS[i].swap(0, Relaxed))
+    }
+}
+// ANCHOR_END: prof
+
 // ANCHOR: matmul
 /// out = W @ x. One output per weight row; rows are split across CPU threads by rayon.
 /// `xq` must hold `x` quantized (QVec::quantize); quantized weights use it, float weights use `x`.
@@ -294,6 +330,10 @@ pub fn kernels() -> &'static Kernels {
 pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec) {
     assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
     assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+    if threadpool::spinning() {
+        return matmul_fused_pool(&mut [(out, w)], x, xq); // the spin pool (Kernel Engineering chapter)
+    }
+    let _t = prof::time(prof::MATMUL);
     let rows = out.par_iter_mut().with_min_len(16).enumerate(); // don't spawn a task per row
     match kernels().for_dtype(w.dtype) {
         Some(dot_q) => {
@@ -316,6 +356,10 @@ pub fn matmul_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
         assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
         assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
     }
+    if threadpool::spinning() {
+        return matmul_fused_pool(jobs, x, xq);
+    }
+    let _t = prof::time(prof::MATMUL);
     let xr = xq.slice(0, x.len());
     jobs.par_iter_mut()
         .flat_map(|(out, w)| {
@@ -349,6 +393,10 @@ pub fn matmul_batch_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QV
         assert_eq!(x.len(), n * w.cols, "matmul_batch: input is not n x cols");
         assert_eq!(out.len(), n * w.rows, "matmul_batch: output is not n x rows");
     }
+    if threadpool::spinning() {
+        return matmul_batch_fused_pool(jobs, x, xq, n);
+    }
+    let _t = prof::time(prof::MATMUL);
     // Compute into row-major (rows x n) buffers so each task owns one contiguous output chunk...
     let ws: Vec<&Weight> = jobs.iter().map(|(_, w)| *w).collect();
     let mut ts: Vec<Vec<f32>> = ws.iter().map(|w| vec![0f32; w.rows * n]).collect();
@@ -381,6 +429,109 @@ pub fn matmul_batch_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QV
     }
 }
 // ANCHOR_END: matmul_batch
+
+
+/// Use the register-blocked batch kernels (several weight rows per call)? On by default;
+/// IE_BLOCKED=0 or `bench --ab kernels` turns them off.
+static BLOCKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn blocked() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match BLOCKED.load(Relaxed) {
+        0 => {
+            let on = std::env::var("IE_BLOCKED").as_deref() != Ok("0");
+            set_blocked(on);
+            on
+        }
+        b => b == 2,
+    }
+}
+
+pub fn set_blocked(on: bool) {
+    BLOCKED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ANCHOR: matmul_pool
+/// Rows per task. Small enough that 20 threads share a 960-row matmul evenly, big enough that the
+/// shared `fetch_add` isn't hammered.
+const ROWS_PER_TASK: usize = 16;
+
+/// `matmul_fused` on the spin pool. Same math, same order per row: bit-identical outputs.
+/// The task space is flat over all jobs: task t is rows [16c, 16c + 16) of whichever job owns t.
+fn matmul_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
+    let _t = prof::time(prof::MATMUL);
+    let k = kernels();
+    let xr = xq.slice(0, x.len());
+    let mut first = 0;
+    let parts: Vec<_> = jobs
+        .iter_mut()
+        .map(|(out, w)| {
+            assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
+            assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+            let p = (SharedMut::new(out), *w, k.for_dtype(w.dtype), first);
+            first += w.rows.div_ceil(ROWS_PER_TASK);
+            p
+        })
+        .collect();
+    threadpool::run(first, &|t| {
+        let (out, w, dot_q, f) = parts.iter().rev().find(|p| p.3 <= t).unwrap();
+        let r0 = (t - f) * ROWS_PER_TASK;
+        let rows = ROWS_PER_TASK.min(w.rows - r0);
+        let o = unsafe { out.slice(r0, rows) }; // task t is the only one writing these rows
+        for (i, o) in o.iter_mut().enumerate() {
+            *o = match dot_q {
+                Some(f) => f(w.row(r0 + i), xr),
+                None => dot_row(w.dtype, w.row(r0 + i), x),
+            };
+        }
+    });
+}
+// ANCHOR_END: matmul_pool
+
+/// `matmul_batch_fused` on the spin pool: identical per-row work, so identical results.
+fn matmul_batch_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec, n: usize) {
+    let _t = prof::time(prof::MATMUL);
+    let k = kernels();
+    let per_task = (ROWS_PER_TASK / n).max(1);
+    let mut ts: Vec<Vec<f32>> = jobs.iter().map(|(_, w)| vec![0f32; w.rows * n]).collect();
+    let mut first = 0;
+    let parts: Vec<_> = ts
+        .iter_mut()
+        .zip(jobs.iter())
+        .map(|(t, (_, w))| {
+            let dot_n = if n > 1 { k.batch_for_dtype(w.dtype) } else { None };
+            let p = (SharedMut::new(t), *w, k.for_dtype(w.dtype), dot_n, first);
+            first += w.rows.div_ceil(per_task);
+            p
+        })
+        .collect();
+    threadpool::run(first, &|t| {
+        let (buf, w, dot_q, dot_n, f) = parts.iter().rev().find(|p| p.4 <= t).unwrap();
+        let r0 = (t - f) * per_task;
+        let rows = per_task.min(w.rows - r0);
+        let outs = unsafe { buf.slice(r0 * n, rows * n) };
+        for (i, outs) in outs.chunks_mut(n).enumerate() {
+            let row = w.row(r0 + i);
+            if let Some(f) = dot_n {
+                f(row, xq, w.cols, outs);
+                continue;
+            }
+            for (tok, o) in outs.iter_mut().enumerate() {
+                *o = match dot_q {
+                    Some(f) => f(row, xq.slice(tok * w.cols, w.cols)),
+                    None => dot_row(w.dtype, row, &x[tok * w.cols..(tok + 1) * w.cols]),
+                };
+            }
+        }
+    });
+    for ((out, w), t) in jobs.iter_mut().zip(&ts) {
+        for tok in 0..n {
+            for (i, o) in out[tok * w.rows..(tok + 1) * w.rows].iter_mut().enumerate() {
+                *o = t[i * n + tok];
+            }
+        }
+    }
+}
 
 /// RMSNorm (Zhang & Sennrich, 2019): x * w / sqrt(mean(x^2) + eps). LayerNorm without the mean.
 // ANCHOR: rmsnorm

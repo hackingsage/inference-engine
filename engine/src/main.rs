@@ -4,7 +4,7 @@
 //!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
 //!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
-//!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
+//!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
@@ -26,6 +26,7 @@ mod scheduler;
 mod server;
 #[cfg(target_arch = "x86_64")]
 mod simd;
+mod threadpool;
 mod tokenizer;
 
 use std::collections::HashMap;
@@ -162,7 +163,14 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
-        "bench" => bench::run(&model, &tok, &mut state, args.num("max-tokens", 64)?),
+        "bench" => bench::run(
+            &model,
+            &tok,
+            &mut state,
+            args.num("max-tokens", 64)?,
+            args.get("profile").is_some_and(|v| v != "0"),
+            args.get("ab"),
+        ),
         "serve" => {
             let kv_dim = model.cfg.n_kv_heads * model.cfg.head_dim;
             let per_block = 2 * model.cfg.n_layers * kv::BLOCK * kv_dim * 4; // K + V, f32

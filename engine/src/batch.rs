@@ -6,8 +6,6 @@
 //! The matmuls don't care: they see n token vectors and reuse each weight row n times. Only RoPE,
 //! the KV-cache writes and attention need to know which sequence a token belongs to.
 
-use rayon::prelude::*;
-
 use crate::kv::{BLOCK, PagedKv};
 use crate::model::{Model, rmsnorm_rows};
 use crate::ops::{self, dequant_row, matmul_batch, matmul_batch_fused, silu, softmax};
@@ -68,8 +66,9 @@ impl<'a> Model<'a> {
 
             // Attention, one task per (token, head). A token sees positions 0..=pos of *its own*
             // sequence, found through its block table. Other sequences in the batch are invisible.
+            let t_att = ops::prof::time(ops::prof::ATTENTION);
             let (kv_ro, q) = (&*kv, &q);
-            att_out.par_chunks_mut(hd).enumerate().for_each(|(idx, out)| {
+            crate::threadpool::for_each_chunk(&mut att_out, hd, |idx, out| {
                 let (t, h) = (idx / c.n_heads, idx % c.n_heads);
                 let (i, pos) = who[t];
                 let blocks = items[i].blocks;
@@ -85,6 +84,7 @@ impl<'a> Model<'a> {
                     out.iter_mut().zip(vv).for_each(|(o, vv)| *o += a * vv);
                 }
             });
+            drop(t_att);
             xq.quantize(&att_out);
             matmul_batch(&mut xb, &layer.wo, &att_out, &xq, n);
             x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);

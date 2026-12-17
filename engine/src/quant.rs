@@ -31,6 +31,7 @@ pub struct QVec {
 impl QVec {
     pub fn quantize(&mut self, x: &[f32]) {
         assert!(x.len() % QK == 0, "activation length must be a multiple of {QK}");
+        let _t = crate::ops::prof::time(crate::ops::prof::QUANTIZE);
         let nb = x.len() / QK;
         self.d.resize(nb, 0.0);
         self.sum.resize(nb, 0);
