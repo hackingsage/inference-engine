@@ -17,7 +17,8 @@ type EngineRequest struct {
 	Temperature float64 `json:"temperature"`
 	TopP        float64 `json:"top_p"`
 	Seed        *uint64 `json:"seed,omitempty"`
-	JSON        bool    `json:"json,omitempty"` // constrain the output to one JSON object
+	JSON        bool    `json:"json,omitempty"`        // constrain the output to one JSON object
+	Traceparent string  `json:"traceparent,omitempty"` // W3C trace context, so the engine's spans join our trace
 }
 
 type EngineEvent struct {
@@ -35,11 +36,38 @@ type EngineClient struct {
 	Addr string
 }
 
+// ANCHOR: traced
+// Generate wraps generate in two spans: "engine.generate" (the whole call) and "engine.stream"
+// (first token to the end). The engine gets our span as its parent via the traceparent field.
+func (c *EngineClient) Generate(ctx context.Context, req EngineRequest, onToken func(string) bool) (EngineEvent, error) {
+	ctx, span := startSpan(ctx, "engine.generate")
+	req.Traceparent = span.Traceparent()
+	var stream *Span
+	ev, err := c.generate(ctx, req, func(t string) bool {
+		if stream == nil {
+			_, stream = startSpan(ctx, "engine.stream")
+		}
+		return onToken(t)
+	})
+	if stream != nil {
+		stream.EndSpan()
+	}
+	span.Attrs["prompt_tokens"] = ev.PromptTokens
+	span.Attrs["cached_tokens"] = ev.CachedTokens
+	span.Attrs["completion_tokens"] = ev.CompletionTokens
+	span.Attrs["finish_reason"] = ev.FinishReason
+	span.Fail(err)
+	span.EndSpan()
+	return ev, err
+}
+
+// ANCHOR_END: traced
+
 // ANCHOR: generate
-// Generate streams tokens to onToken. Return false from onToken to stop early: we close the
+// generate streams tokens to onToken. Return false from onToken to stop early: we close the
 // connection, the engine's next write fails, and it stops generating.
 // The final event (with token counts) is returned. Cancelling ctx (client hung up) also closes it.
-func (c *EngineClient) Generate(ctx context.Context, req EngineRequest, onToken func(string) bool) (EngineEvent, error) {
+func (c *EngineClient) generate(ctx context.Context, req EngineRequest, onToken func(string) bool) (EngineEvent, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", c.Addr)
 	if err != nil {

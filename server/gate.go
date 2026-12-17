@@ -24,8 +24,11 @@ func NewGate(slots, maxQueue int) *Gate {
 // Acquire blocks until a slot is free, the queue is full, or ctx is cancelled.
 // On success the caller must call the returned release func exactly once.
 func (g *Gate) Acquire(ctx context.Context) (func(), error) {
+	_, span := startSpan(ctx, "gateway.queue_wait") // tracing: how long this request waited for a slot
+	defer span.EndSpan()
 	if g.waiting.Add(1) > g.maxQueue {
 		g.waiting.Add(-1)
+		span.Fail(errQueueFull)
 		return nil, errQueueFull
 	}
 	defer g.waiting.Add(-1)
