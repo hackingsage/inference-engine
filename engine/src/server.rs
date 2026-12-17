@@ -39,6 +39,9 @@ struct Request {
     /// Constrain the output to a single JSON object (constrained decoding).
     #[serde(default)]
     json: bool,
+    /// W3C trace context from the gateway ("00-<trace id>-<span id>-01"), for distributed tracing.
+    #[serde(default)]
+    traceparent: Option<String>,
 }
 fn default_max_tokens() -> usize {
     256
@@ -86,6 +89,7 @@ pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: 
 // ANCHOR_END: serve
 
 fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<scheduler::Request>) -> Result<()> {
+    let received = std::time::SystemTime::now();
     conn.set_nodelay(true)?; // send each token immediately instead of batching small packets (Nagle)
     let mut writer = conn.try_clone()?;
     let mut line = String::new();
@@ -115,6 +119,7 @@ fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<schedu
             Event::Text(t) => send(&mut writer, &json!({"token": t}))?,
             Event::Error(e) => return send(&mut writer, &json!({"error": e})),
             Event::Done(s) => {
+                crate::telemetry::finish_request(req.traceparent.as_deref(), received, &s);
                 return send(
                     &mut writer,
                     &json!({

@@ -6,7 +6,7 @@
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
 //!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU
-//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256]
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
 //! Common options: --json true (constrain output to one JSON object)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
@@ -26,6 +26,7 @@ mod scheduler;
 mod server;
 #[cfg(target_arch = "x86_64")]
 mod simd;
+mod telemetry;
 mod tokenizer;
 
 use std::collections::HashMap;
@@ -172,6 +173,11 @@ fn run() -> Result<()> {
                 max_seqs: args.num("max-seqs", 8)?,
                 max_batch_tokens: args.num("batch-tokens", 256)?,
             };
+            // Prometheus /metrics + /healthz on a side port; spans go to OTEL_EXPORTER_OTLP_ENDPOINT if set.
+            if let Some(a) = args.get("metrics-addr") {
+                telemetry::serve_http(a)?;
+            }
+            telemetry::init_exporter("engine");
             server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg)
         }
         other => Err(format!("unknown command '{other}' (try: engine help)").into()),
