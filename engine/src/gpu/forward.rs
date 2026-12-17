@@ -363,6 +363,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         let kv_bytes = 2 * c.n_layers * ctx * kv_dim * kv_elem;
         let (rope_op, split_op) =
             if opts.kv_f16 { (Op::RopeBatchF16, Op::AttnSplitF16) } else { (Op::RopeBatch, Op::AttnSplit) };
+        // ANCHOR: split_steps
         // `split`: an Attention step (bufs pos, q, kc, vc, out) as split + merge for `n` tokens.
         let split = |st: &Step, q: usize, out: usize, n: usize, s: u32| -> [Step; 2] {
             let (kc, vc) = (st.bufs[2], st.bufs[3]);
@@ -386,6 +387,9 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             ]
         };
 
+        // ANCHOR_END: split_steps
+
+        // ANCHOR: prefill_graph
         let mut prefill = Vec::new();
         let (mut px, mut pcs) = (0, 0);
         if chunk > 0 {
@@ -433,6 +437,8 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 return Err(format!("chunk {chunk} needs more than {max_x} workgroups in one dimension").into());
             }
         }
+        // ANCHOR_END: prefill_graph
+        // ANCHOR: decode_split
         if opts.splits > 0 {
             let old = std::mem::take(&mut steps);
             for st in old {
@@ -443,6 +449,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 }
             }
         }
+        // ANCHOR_END: decode_split
         // ANCHOR_END: rewrite
 
         let programs =

@@ -16,6 +16,7 @@ mod shaders {
     use naga::front::glsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
+    // ANCHOR: shaders
     /// (output name, source file, preprocessor defines). One source can become several shaders:
     /// matmat.comp is compiled once per weight type, rope and attention once per KV-cache type.
     pub const SHADERS: [(&str, &str, &[&str]); 16] = [
@@ -37,6 +38,7 @@ mod shaders {
         ("matmat_q4_k", "matmat", &["Q4_K"]),
         ("matmat_q6_k", "matmat", &["Q6_K"]),
     ];
+    // ANCHOR_END: shaders
 
     // ANCHOR: compile
     pub fn compile_all() -> Result<(), String> {
