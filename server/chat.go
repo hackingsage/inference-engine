@@ -449,7 +449,11 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		send(map[string]any{"type": "done", "usage": usage})
 	}
 	if !body.Regenerate && (body.Memory == nil || *body.Memory) {
-		go s.extractMemories(userMsg)
+		s.bg.Add(1) // tracked, so shutdown (and tests) wait instead of killing a half-written memory.json
+		go func() {
+			defer s.bg.Done()
+			s.extractMemories(userMsg)
+		}()
 	}
 }
 

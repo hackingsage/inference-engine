@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -30,6 +31,7 @@ type Server struct {
 
 	store *ChatStore // the chat app's conversations and memory (chat.go)
 	chat  chatConfig
+	bg    sync.WaitGroup // background work (memory extraction) that must finish before shutdown
 }
 
 // StopList accepts OpenAI's `stop`, which may be a string or an array of strings.

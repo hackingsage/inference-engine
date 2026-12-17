@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -135,11 +136,23 @@ func TestTraceContextFlowsToEngineAndCollector(t *testing.T) {
 }
 
 func TestStatusMetricsCountResponses(t *testing.T) {
+	// The counters are process-global, so compare before/after instead of an absolute value
+	// (an absolute check fails under `go test -count=2`).
+	teapots := func() int {
+		var b strings.Builder
+		writeStatusMetrics(&b)
+		var n int
+		for _, line := range strings.Split(b.String(), "\n") {
+			if v, ok := strings.CutPrefix(line, `ie_http_responses_total{code="418"} `); ok {
+				fmt.Sscan(v, &n)
+			}
+		}
+		return n
+	}
+	before := teapots()
 	h := withTelemetry(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) }))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/x", nil))
-	var b strings.Builder
-	writeStatusMetrics(&b)
-	if !strings.Contains(b.String(), `ie_http_responses_total{code="418"} 1`) {
-		t.Fatalf("metrics:\n%s", b.String())
+	if after := teapots(); after != before+1 {
+		t.Fatalf("418 count went from %d to %d, want +1", before, after)
 	}
 }

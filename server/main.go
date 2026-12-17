@@ -97,6 +97,7 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		srv.Shutdown(shutdownCtx)
+		s.bg.Wait() // background memory extraction finishes its write before we exit
 		shutdownExporter(shutdownCtx)
 	}()
 

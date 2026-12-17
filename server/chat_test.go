@@ -58,11 +58,13 @@ func newChatServer(t *testing.T, ctxTokens int) (*Server, *atomic.Int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Server{
+	s := &Server{
 		engine: &EngineClient{Addr: scriptedEngine(t, &prompts)},
 		gate:   NewGate(4, 16), tmpl: templates["chatml"], model: "test", maxToken: 512,
 		store: store, chat: chatConfig{ctxTokens: ctxTokens, maxNew: 64},
-	}, &prompts
+	}
+	t.Cleanup(s.bg.Wait) // runs before TempDir's cleanup (LIFO), so no write lands after removal
+	return s, &prompts
 }
 
 func sendChat(t *testing.T, s *Server, id, content string) []map[string]any {
