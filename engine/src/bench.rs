@@ -19,6 +19,12 @@ use std::sync::atomic::Ordering::Relaxed;
 /// Read-bandwidth test (like STREAM's "sum" kernel): every thread sums its slice of a 1 GiB buffer.
 /// 1 GiB is far larger than any cache, so every pass streams from DRAM. Best of `passes` is reported.
 pub fn memory_bandwidth_gbs(passes: usize) -> f64 {
+    // Every logical CPU, whatever --threads says: the roofline is a property of the machine.
+    let all = rayon::ThreadPoolBuilder::new().build().expect("thread pool");
+    all.install(|| bandwidth(passes))
+}
+
+fn bandwidth(passes: usize) -> f64 {
     let n = (1usize << 30) / 4;
     let buf: Vec<f32> = (0..n).into_par_iter().map(|i| (i % 7) as f32).collect(); // touch every page first
     let mut best = 0f64;
@@ -36,7 +42,7 @@ pub fn memory_bandwidth_gbs(passes: usize) -> f64 {
 pub fn run(model: &Model, tok: &Tokenizer, state: &mut State, n_decode: usize, profile: bool, ab: Option<&str>) -> Result<()> {
     let bw = memory_bandwidth_gbs(5);
     let bytes = model.bytes_per_token() as f64;
-    println!("memory bandwidth (read, all threads): {bw:.1} GB/s");
+    println!("memory bandwidth (read, all CPUs):    {bw:.1} GB/s");
     println!("weights read per token:              {:.0} MB", bytes / 1e6);
     println!("roofline for decode:                 {:.1} tok/s  (bandwidth / bytes per token)\n", bw * 1e9 / bytes);
 
@@ -149,8 +155,10 @@ impl<'m, 'a> Sweep<'m, 'a> {
             }
         }
     }
-    // ANCHOR_END: batch_sweep
+}
+// ANCHOR_END: batch_sweep
 
+impl Sweep<'_, '_> {
     // ANCHOR: ab
     /// Same-run A/B: alternate two variants step by step, so laptop throttling and background noise
     /// hit both equally. Comparing two separate runs on a laptop compares two thermal states.

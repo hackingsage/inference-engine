@@ -90,6 +90,7 @@ fn run() -> Result<()> {
     if let Some(n) = args.get("threads") {
         let n: usize = n.parse().map_err(|_| "--threads must be a number")?;
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+        threadpool::set_threads(n);
     }
 
     #[cfg(feature = "vulkan")]
@@ -129,14 +130,15 @@ fn run() -> Result<()> {
     let ctx = if args.cmd == "serve" { 1 } else { args.num("ctx", 2048)? };
     let mut state = State::new(&model.cfg, ctx);
     eprintln!(
-        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads | {} kernels",
+        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads ({:?}) | {} kernels",
         model.cfg.n_layers,
         model.cfg.dim,
         model.cfg.vocab_size,
         t0.elapsed().as_secs_f64() * 1000.0,
         state.ctx,
         state.kv_cache_bytes() as f64 / (1 << 20) as f64,
-        rayon::current_num_threads(),
+        if threadpool::spinning() { threadpool::pool(threadpool::backend() == threadpool::Backend::SpinPinned).threads() } else { rayon::current_num_threads() },
+        threadpool::backend(),
         ops::kernels().name
     );
 

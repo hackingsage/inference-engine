@@ -2,18 +2,19 @@
 //!
 //! rayon is a general-purpose work-stealing pool: idle workers go to sleep in the OS, and every
 //! parallel region pays to wake them up and to wait for the last one. A decode step has ~120 regions
-//! of ~20-50 us each, so that fixed cost matters. llama.cpp's answer, copied here:
+//! of ~20-50 us each, so that fixed cost matters. llama.cpp's answer, adapted here:
 //!
 //! - the threads are created once and never leave the pool;
-//! - between regions they *spin* on an atomic "epoch" counter instead of sleeping, so starting a
-//!   region is one atomic store that every worker sees within ~100 ns;
-//! - tasks are handed out with one atomic counter (`fetch_add`), so fast cores simply take more;
-//! - the region ends when every worker has checked in (a spin barrier).
+//! - between regions they *spin* on one atomic word instead of sleeping, so starting a region is
+//!   one atomic store that every worker sees within ~100 ns;
+//! - tasks are claimed one at a time from that same word, so fast cores simply take more;
+//! - the region ends when every *task* is done. Not every *worker*: a worker the OS has descheduled
+//!   must not hold up a region it never joined (see the book for how that went wrong).
 //!
 //! Spinning burns CPU, so a worker that sees no work for SPIN goes to sleep (`thread::park`)
 //! and the next region wakes it. `IE_POOL=rayon` switches every call site back to rayon.
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -24,42 +25,64 @@ use rayon::prelude::*;
 /// tokens (sampling, detokenizing), short enough not to cook an idle laptop.
 const SPIN: Duration = Duration::from_millis(2);
 
-/// One atomic per cache line, so workers hammering `next` don't slow down readers of `epoch`.
+/// One atomic per cache line, so the contended `next` word doesn't slow down `done`.
 #[repr(align(64))]
 struct Padded<T>(T);
 
 /// A region: `f(i)` for every i in 0..n. Lives on the caller's stack for the region's duration.
-struct Job<'a> {
-    f: &'a (dyn Fn(usize) + Sync),
-    n: usize,
+type Job<'a> = &'a (dyn Fn(usize) + Sync);
+
+// ANCHOR: word
+/// The region's whole state in one atomic word: | epoch: 24 bits | n: 20 bits | next index: 20 bits |.
+/// A worker claims task i with one compare-and-swap that also checks the epoch and i < n, so a
+/// worker waking up late can never claim a task of a region that has already moved on.
+// shortcut: epoch wraps after 16M regions; a worker stalled between its load and its CAS for
+// exactly 2^24 regions with identical n and index would claim a stale task. Use 128-bit CAS if paranoid.
+const BITS: u32 = 20;
+const MASK: u64 = (1 << BITS) - 1;
+fn pack(epoch: u64, n: usize, i: usize) -> u64 {
+    (epoch << (2 * BITS)) | ((n as u64) << BITS) | i as u64
 }
+fn unpack(w: u64) -> (u64, usize, usize) {
+    (w >> (2 * BITS), ((w >> BITS) & MASK) as usize, (w & MASK) as usize)
+}
+// ANCHOR_END: word
 
 struct Shared {
-    epoch: Padded<AtomicUsize>,
+    word: Padded<AtomicU64>,
     job: Padded<AtomicPtr<Job<'static>>>,
-    next: Padded<AtomicUsize>,
-    remaining: Padded<AtomicUsize>,
+    done: Padded<AtomicUsize>,
     sleeping: Padded<AtomicUsize>,
 }
 
 pub struct Pool {
     shared: &'static Shared,
     workers: Vec<Thread>,
-    /// One region at a time. A second caller (e.g. parallel tests) falls back to rayon.
-    busy: Mutex<()>,
+    /// One region at a time (holds the epoch). A second caller, e.g. parallel tests, falls back to rayon.
+    busy: Mutex<u64>,
 }
 
-// ANCHOR: run_tasks
-fn run_tasks(sh: &Shared, job: &Job) {
+// ANCHOR: claim
+/// Claim and run tasks of region `epoch` until none are left.
+fn run_tasks(sh: &Shared, epoch: u64, job: *const Job<'static>) {
+    let mut w = sh.word.0.load(Relaxed);
     loop {
-        let i = sh.next.0.fetch_add(1, Relaxed);
-        if i >= job.n {
+        let (e, n, i) = unpack(w);
+        if e != epoch || i >= n {
             return;
         }
-        (job.f)(i);
+        match sh.word.0.compare_exchange_weak(w, w + 1, Acquire, Relaxed) {
+            Ok(_) => {
+                // Task i is ours, so region `epoch` can't finish before we report it: `job` is alive.
+                unsafe { (*job)(i) };
+                sh.done.0.fetch_add(1, Release);
+                w = sh.word.0.load(Relaxed);
+            }
+            Err(now) => w = now, // someone else claimed it (or a new region started); retry
+        }
     }
 }
-// ANCHOR_END: run_tasks
+// ANCHOR_END: claim
 
 // ANCHOR: worker
 fn worker(sh: &'static Shared, core: Option<usize>) {
@@ -71,29 +94,28 @@ fn worker(sh: &'static Shared, core: Option<usize>) {
         // Wait for a new epoch: spin first (fast wake-up), park if nothing comes for a while.
         let t0 = Instant::now();
         let mut spins = 0u32;
-        loop {
-            let e = sh.epoch.0.load(Acquire);
+        let epoch = loop {
+            let e = unpack(sh.word.0.load(Acquire)).0;
             if e != seen {
-                seen = e;
-                break;
+                break e;
             }
             std::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins % 1024 == 0 && t0.elapsed() > SPIN {
-                // Announce we're about to sleep, *then* re-check: the caller bumps the epoch and
+                // Announce we're about to sleep, *then* re-check: the caller publishes the region and
                 // then reads `sleeping`, so at least one of us sees the other (SeqCst on both).
                 sh.sleeping.0.fetch_add(1, SeqCst);
-                while sh.epoch.0.load(SeqCst) == seen {
+                while unpack(sh.word.0.load(SeqCst)).0 == seen {
                     thread::park();
                 }
                 sh.sleeping.0.fetch_sub(1, SeqCst);
             }
-        }
-        // shortcut: a panicking task kills this worker and the next region spins forever; fine for
-        // kernels that don't panic, add catch_unwind if tasks ever run user code.
-        let job = unsafe { &*sh.job.0.load(Acquire) };
-        run_tasks(sh, job);
-        sh.remaining.0.fetch_sub(1, Release);
+        };
+        seen = epoch;
+        // May already belong to a later region; run_tasks only dereferences it after a claim succeeds.
+        // shortcut: a panicking task kills this worker; the region still finishes (other threads
+        // claim the rest) but the panicked task's `done` never arrives and the caller hangs.
+        run_tasks(sh, epoch, sh.job.0.load(Acquire));
     }
 }
 // ANCHOR_END: worker
@@ -101,10 +123,9 @@ fn worker(sh: &'static Shared, core: Option<usize>) {
 impl Pool {
     fn new(threads: usize, cores: Option<Vec<usize>>) -> Pool {
         let shared: &'static Shared = Box::leak(Box::new(Shared {
-            epoch: Padded(AtomicUsize::new(0)),
+            word: Padded(AtomicU64::new(0)),
             job: Padded(AtomicPtr::new(std::ptr::null_mut())),
-            next: Padded(AtomicUsize::new(0)),
-            remaining: Padded(AtomicUsize::new(0)),
+            done: Padded(AtomicUsize::new(0)),
             sleeping: Padded(AtomicUsize::new(0)),
         }));
         if let Some(c) = &cores {
@@ -116,40 +137,67 @@ impl Pool {
                 thread::Builder::new().name(format!("ie-worker-{w}")).spawn(move || worker(shared, core)).unwrap().thread().clone()
             })
             .collect();
-        Pool { shared, workers, busy: Mutex::new(()) }
+        Pool { shared, workers, busy: Mutex::new(0) }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.workers.len() + 1
     }
 
     // ANCHOR: run
     /// Run `f(i)` for every i in 0..n on all pool threads (the caller included); returns when all
-    /// are done. `f` may borrow from the caller's stack: we don't return until no worker can touch it.
+    /// are done. `f` may borrow from the caller's stack: we don't return until no task can touch it.
     pub fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let Ok(_guard) = self.busy.try_lock() else {
+        let Ok(mut epoch) = self.busy.try_lock() else {
             return (0..n).into_par_iter().for_each(f);
         };
+        if n == 0 {
+            return;
+        }
+        assert!(n as u64 <= MASK, "too many tasks for one region");
         let sh = self.shared;
-        let job = Job { f, n };
-        // Erase the lifetime: sound because we wait below until every worker has finished with it.
+        *epoch = (*epoch + 1) & ((1 << (64 - 2 * BITS)) - 1);
+        let job: Job = f;
+        // Erase the lifetime: sound because we don't return until all n tasks have finished.
         sh.job.0.store(&job as *const Job as *mut Job<'static>, Relaxed);
-        sh.next.0.store(0, Relaxed);
-        sh.remaining.0.store(self.workers.len(), Relaxed);
-        sh.epoch.0.fetch_add(1, SeqCst); // publishes the three stores above ("go!")
+        sh.done.0.store(0, Relaxed);
+        sh.word.0.store(pack(*epoch, n, 0), SeqCst); // publishes the stores above: "go!"
         if sh.sleeping.0.load(SeqCst) > 0 {
             self.workers.iter().for_each(Thread::unpark);
         }
-        run_tasks(sh, &job); // the caller works too, instead of waiting idle
-        while sh.remaining.0.load(Acquire) != 0 {
-            std::hint::spin_loop(); // the barrier
+        run_tasks(sh, *epoch, &job as *const Job as *const Job<'static>); // the caller works too
+        while sh.done.0.load(Acquire) != n {
+            std::hint::spin_loop(); // the barrier: wait for tasks still running elsewhere
         }
     }
     // ANCHOR_END: run
 }
 
-/// The process-wide pools: as many threads as rayon's (so `--threads N` applies to all backends).
-/// The pinned one fixes thread i to the i-th CPU of `topology::preferred_order()`.
+/// Set by `--threads N`; 0 = choose automatically (see `default_threads`).
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_threads(n: usize) {
+    THREADS.store(n, Relaxed);
+}
+
+// ANCHOR: default_threads
+/// One thread per physical P-core and E-core: no hyper-thread siblings (they share a core's load
+/// ports, and a spinning sibling steals issue slots) and no low-power cores (the slowest thread sets
+/// the pace of every region). Falls back to rayon's count where the topology is unknown.
+pub fn default_threads() -> usize {
+    let big = topology::cpus().iter().filter(|&&(_, kind, first)| first && kind != topology::Kind::LowPower).count();
+    if big > 0 { big } else { rayon::current_num_threads() }
+}
+// ANCHOR_END: default_threads
+
+/// The process-wide pools. The pinned one fixes thread i to the i-th CPU of `topology::preferred_order()`.
 pub fn pool(pinned: bool) -> &'static Pool {
     static P: [OnceLock<Pool>; 2] = [OnceLock::new(), OnceLock::new()];
     P[pinned as usize].get_or_init(|| {
-        let n = rayon::current_num_threads();
+        let n = match THREADS.load(Relaxed) {
+            0 => default_threads(),
+            n => n,
+        };
         let cores = if pinned { Some(topology::preferred_order()).filter(|c| c.len() >= n) } else { None };
         Pool::new(n, cores)
     })
