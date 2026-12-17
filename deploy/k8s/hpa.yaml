@@ -1,0 +1,23 @@
+# Scale replicas on CPU. For CPU inference that's an honest signal: a busy engine pegs its cores.
+# A better signal is queue depth (engine_waiting_sequences); that needs a custom-metrics adapter
+# (e.g. prometheus-adapter) and is sketched in the book, "Deploying Like Production".
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: inference
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: StatefulSet, name: inference }
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 } # of the 4-core request
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+    scaleDown:
+      # A new replica starts with a cold prefix cache and must load the model: don't flap.
+      stabilizationWindowSeconds: 600
+      policies: [{ type: Pods, value: 1, periodSeconds: 300 }]

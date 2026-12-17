@@ -62,8 +62,11 @@ function addCopyButtons(el) {
 }
 
 // ---------------------------------------------------------------- API
+// Only needed when the gateway runs with -api-keys.
+const authHeaders = () => (opt("apiKey", "") ? { Authorization: `Bearer ${opt("apiKey", "")}` } : {});
+
 async function api(path, options = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  const r = await fetch(path, { headers: { "Content-Type": "application/json", ...authHeaders() }, ...options });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || `HTTP ${r.status}`);
   return r.status === 204 ? null : r.json();
 }
@@ -189,7 +192,7 @@ async function send({ regenerate = false } = {}) {
   try {
     const r = await fetch(`/api/conversations/${state.convId}/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ content, regenerate, tools: opt("tools", true), memory: opt("memory", true), temperature: opt("temp", 0.7) }),
       signal: state.abort.signal,
     });
@@ -268,13 +271,14 @@ function openSettings() {
   $("setTemp").value = opt("temp", 0.7);
   $("tempValue").textContent = opt("temp", 0.7);
   $("setSystem").value = opt("system", "");
+  $("setKey").value = opt("apiKey", "");
   $("settingsDialog").showModal();
 }
 
 $("settingsDialog").addEventListener("close", () => {
   Object.assign(settings, {
     tools: $("setTools").checked, memory: $("setMemory").checked,
-    temp: parseFloat($("setTemp").value), system: $("setSystem").value,
+    temp: parseFloat($("setTemp").value), system: $("setSystem").value, apiKey: $("setKey").value.trim(),
   });
   localStorage.setItem("chat-settings", JSON.stringify(settings));
 });

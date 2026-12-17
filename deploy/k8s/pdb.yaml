@@ -1,0 +1,18 @@
+# Voluntary disruptions (node drains, upgrades) take down at most one replica at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: inference
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: inference }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: router
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: router }

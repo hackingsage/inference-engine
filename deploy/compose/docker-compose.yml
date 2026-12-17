@@ -1,0 +1,73 @@
+# The whole stack on one machine: engine + gateway, plus Prometheus, Grafana and Jaeger to watch it.
+#
+#   cd deploy/compose
+#   MODEL_FILE=smollm2-360m-instruct-q8_0.gguf docker compose up --build
+#
+#   gateway  http://localhost:8080/v1   (OpenAI-compatible)
+#   grafana  http://localhost:3000      (dashboard "Inference Engine", no login)
+#   jaeger   http://localhost:16686     (traces: services gateway, engine, agent)
+#   prometheus http://localhost:9091
+#
+# The model comes from ../../models (the repo's models/ folder) mounted read-only: never baked in.
+# See the book, "Deploying Like Production".
+name: inference-engine
+
+x-otel: &otel
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+services:
+  engine:
+    build: { context: ../.., dockerfile: deploy/docker/engine.Dockerfile }
+    image: inference-engine/engine:dev
+    command:
+      - serve
+      - --model
+      - /models/${MODEL_FILE:-smollm2-360m-instruct-q8_0.gguf}
+      - --addr
+      - 0.0.0.0:7070
+      - --metrics-addr
+      - 0.0.0.0:9090
+      - --max-seqs
+      - "8"
+      - --kv-mb
+      - "1024"
+    environment: *otel
+    volumes:
+      - ${MODELS_DIR:-../../models}:/models:ro
+    restart: unless-stopped
+
+  gateway:
+    build: { context: ../.., dockerfile: deploy/docker/gateway.Dockerfile }
+    image: inference-engine/gateway:dev
+    command: ["-addr", "0.0.0.0:8080", "-engine", "engine:7070", "-slots", "8", "-max-queue", "16"]
+    environment:
+      <<: *otel
+      IE_API_KEYS: ${IE_API_KEYS:-} # comma-separated; empty = no auth
+    ports: ["8080:8080"]
+    depends_on: [engine]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9091:9090"]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true" # local demo only: anyone who can reach port 3000 is admin
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/inference-engine.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0 # Jaeger v2 all-in-one: OTLP on 4317 (gRPC) / 4318 (HTTP), UI on 16686
+    environment:
+      JAEGER_LISTEN_HOST: 0.0.0.0 # accept OTLP from the other containers, not just localhost
+    ports: ["16686:16686", "4318:4318"]

@@ -113,7 +113,7 @@ dialog h2 { margin: 0 0 6px; font-size: 19px; }
 .memory-list li { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-bottom: 1px solid var(--line); padding: 6px 0; }
 .memory-list button { font: inherit; font-size: 14px; color: var(--muted); background: none; border: 0; cursor: pointer; text-decoration: underline; }
 .settings { display: grid; gap: 10px; margin-top: 12px; }
-.settings textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-s); padding: 8px; }
+.settings textarea, .settings input[type="password"] { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-s); padding: 8px; }
 .settings .btn { justify-self: end; margin-top: 6px; }
 
 @media (max-width: 760px) {

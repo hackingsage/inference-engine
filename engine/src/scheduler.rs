@@ -174,6 +174,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
     let table = TokenTable::new(tok); // token bytes for JSON-constrained requests, decoded once
     let mut waiting: VecDeque<Request> = VecDeque::new();
     let mut running: Vec<Seq> = Vec::new();
+    let _alive = crate::telemetry::SchedulerAlive::new(); // for the engine's /healthz
     loop {
         // 1. Intake. Block only when there's nothing at all to do.
         if running.is_empty() && waiting.is_empty() {
@@ -228,6 +229,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
                 }
             })
             .collect();
+        let t_step = Instant::now();
         let mut logits = model.forward_batch(kv, &items);
 
         // 5. Sample, stream, retire.
@@ -249,6 +251,8 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
         for (i, reason) in finished {
             running.swap_remove(i).finish(kv, reason);
         }
+        let step_tokens = plan.iter().map(|&(_, k)| k).sum();
+        crate::telemetry::record_step(running.len(), waiting.len(), kv.n_blocks, kv.available(), step_tokens, t_step.elapsed());
     }
 }
 // ANCHOR_END: run

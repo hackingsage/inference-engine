@@ -1,0 +1,20 @@
+# kubectl apply -k deploy/k8s
+# Images: build and push deploy/docker/*.Dockerfile, then set the names here (kustomize edit set image).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs: { app.kubernetes.io/part-of: inference-engine }
+resources:
+  - configmap.yaml
+  - models-pvc.yaml
+  - inference.yaml
+  - router.yaml
+  - hpa.yaml
+  - pdb.yaml
+images:
+  - name: inference-engine/engine
+    newTag: dev
+  - name: inference-engine/gateway
+    newTag: dev
+  - name: inference-engine/router
+    newTag: dev

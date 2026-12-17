@@ -1,0 +1,117 @@
+# One replica = one engine + its gateway, in the same pod.
+#
+# Why not a separate gateway Deployment? The gateway's admission gate (-slots, -max-queue) is sized
+# for exactly one engine, and the engine's prefix cache only helps if a conversation keeps landing on
+# the same engine. A Service between gateway and engines would spread connections at random and
+# break both. So the pair scales together, and the router (router.yaml) does the spreading, by
+# conversation. A StatefulSet gives replicas stable names (inference-0, inference-1, ...), which
+# makes logs, metrics and traces easy to line up.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-headless
+spec:
+  clusterIP: None # headless: DNS returns one A record per *ready* pod; the router resolves it
+  selector: { app: inference }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    - { name: metrics, port: 9090, targetPort: metrics }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: inference
+spec:
+  serviceName: inference-headless
+  replicas: 2
+  podManagementPolicy: Parallel # replicas are independent: start them all at once
+  selector:
+    matchLabels: { app: inference }
+  template:
+    metadata:
+      labels: { app: inference }
+    spec:
+      # Shutdown order: the gateway gets SIGTERM after 5 s and drains in-flight generations for up
+      # to 30 s; the engine's preStop holds it alive for 40 s so those generations can finish.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532 # distroless "nonroot"
+        seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: models
+          persistentVolumeClaim: { claimName: models, readOnly: true }
+      containers:
+        - name: engine
+          image: inference-engine/engine
+          args:
+            - serve
+            - --model
+            - /models/$(MODEL_FILE)
+            - --addr
+            - 127.0.0.1:7070 # only the gateway in this pod talks to the engine
+            - --metrics-addr
+            - 0.0.0.0:9090
+            - --max-seqs
+            - $(MAX_SEQS)
+            - --kv-mb
+            - $(KV_MB)
+          envFrom: [{ configMapRef: { name: inference-config } }]
+          ports:
+            - { name: metrics, containerPort: 9090 }
+          volumeMounts:
+            - { name: models, mountPath: /models, readOnly: true }
+          resources:
+            # CPU inference: ask for real cores. No CPU limit on purpose: a limit means CFS
+            # throttling, which shows up as random multi-millisecond stalls in every token.
+            requests: { cpu: "4", memory: 3Gi }
+            limits: { memory: 4Gi } # model (mmap) + KV pool + headroom; adjust with KV_MB
+          # ANCHOR: probes
+          # Loading a model takes seconds to minutes; /healthz only answers once the scheduler runs.
+          startupProbe:
+            httpGet: { path: /healthz, port: metrics }
+            periodSeconds: 5
+            failureThreshold: 60 # up to 5 minutes
+          livenessProbe:
+            httpGet: { path: /healthz, port: metrics }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop: { sleep: { seconds: 40 } }
+          # ANCHOR_END: probes
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+        - name: gateway
+          image: inference-engine/gateway
+          args:
+            - -addr=0.0.0.0:8080
+            - -engine=127.0.0.1:7070
+            - -slots=$(MAX_SEQS)
+            - -max-queue=$(MAX_QUEUE)
+            - -rate-limit=$(RATE_LIMIT)
+          envFrom: [{ configMapRef: { name: inference-config } }]
+          env:
+            - name: IE_API_KEYS # comma-separated bearer keys; Secret is optional (no keys = no auth)
+              valueFrom: { secretKeyRef: { name: inference-api-keys, key: keys, optional: true } }
+          ports:
+            - { name: http, containerPort: 8080 }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          # The gateway's /healthz dials the engine, so "ready" means the pair can serve.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /metrics, port: http } # not /healthz: a slow engine must not restart the gateway
+            periodSeconds: 10
+          lifecycle:
+            preStop: { sleep: { seconds: 5 } } # let endpoints and the router notice before we stop accepting
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

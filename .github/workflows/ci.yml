@@ -62,7 +62,20 @@ jobs:
           go-version-file: server/go.mod
           cache: false # standard library only: no go.sum, nothing to cache
       - run: go vet ./...
-      - run: go test -race ./... # -race needs cgo; ubuntu runners ship gcc
+      - run: go test -race ./... # -race needs cgo; ubuntu runners ship gcc (includes ./cmd/router)
+
+  deploy:
+    name: Images and manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Builds only, never pushes. Images carry no model: it is mounted at run time.
+      - run: docker build -f deploy/docker/gateway.Dockerfile -t inference-engine/gateway:ci .
+      - run: docker build -f deploy/docker/gateway.Dockerfile --build-arg CMD=./cmd/router -t inference-engine/router:ci .
+      - run: docker build -f deploy/docker/engine.Dockerfile -t inference-engine/engine:ci .
+      - run: docker compose -f deploy/compose/docker-compose.yml config --quiet
+      # Render the kustomization and check every object against the Kubernetes API schemas.
+      - run: kubectl kustomize deploy/k8s | docker run -i --rm ghcr.io/yannh/kubeconform:v0.7.0 -strict -summary -
 
   python:
     name: Python ${{ matrix.python }}

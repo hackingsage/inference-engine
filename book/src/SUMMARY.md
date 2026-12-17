@@ -61,6 +61,8 @@
 # Part VII: Advanced
 
 - [Making It Feel Like ChatGPT](advanced/chat-app.md)
+- [Observability: Traces Through Three Languages](advanced/observability.md)
+- [Deploying Like Production](advanced/deploy.md)
 
 ---
 
