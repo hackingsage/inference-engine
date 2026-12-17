@@ -41,6 +41,13 @@ mdbook serve book --open
 | GPU (Vulkan, `--features vulkan`) | whole decode forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; ties the idle CPU on 1.7B (~34 tok/s) |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
+## Chat app
+
+Run the engine and the gateway (below), then open **http://127.0.0.1:8080/**: a ChatGPT-style chat that
+streams answers, keeps your conversations, remembers facts about you across chats (grounded so it can't
+invent them), summarizes long chats to fit the context window, and uses a calculator and a clock when
+needed. All local. How it works: [Making It Feel Like ChatGPT](https://hackingsage.github.io/inference-engine/advanced/chat-app.html).
+
 ## Quick start
 
 Prerequisites: Rust (stable), Go ≥ 1.22, Python ≥ 3.11. No other dependencies to run.

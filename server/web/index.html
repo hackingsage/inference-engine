@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Chat</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <button class="new-chat" id="newChat" type="button">New chat</button>
+      <nav>
+        <ul class="conv-list" id="convList"></ul>
+      </nav>
+      <div class="sidebar-foot">
+        <button class="link-btn" id="openMemory" type="button">What I remember about you</button>
+        <button class="link-btn" id="openSettings" type="button">Settings</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu" id="toggleSidebar" type="button" aria-label="Show conversations" aria-controls="sidebar">☰</button>
+        <h1 id="convTitle">New chat</h1>
+      </header>
+
+      <section class="thread" id="thread" aria-live="polite" aria-busy="false">
+        <div class="empty" id="empty">
+          <p class="empty-title">Ask anything.</p>
+          <p>This assistant runs entirely on your computer, on the inference engine in this repository. It remembers your conversations and a few facts about you, and it can use a calculator and a clock.</p>
+        </div>
+      </section>
+
+      <form class="composer" id="composer">
+        <label for="input" class="visually-hidden">Message</label>
+        <textarea id="input" rows="1" placeholder="Message the assistant" autocomplete="off"></textarea>
+        <button type="submit" id="send" class="send">Send</button>
+        <button type="button" id="stop" class="stop" hidden>Stop</button>
+      </form>
+      <p class="hint">Enter to send, Shift+Enter for a new line. Answers come from a small local model and can be wrong.</p>
+    </main>
+  </div>
+
+  <dialog id="memoryDialog" aria-labelledby="memoryTitle">
+    <h2 id="memoryTitle">What I remember about you</h2>
+    <p class="muted">Facts picked up from your messages. They're added to every new conversation. Remove anything you don't want remembered.</p>
+    <ul class="memory-list" id="memoryList"></ul>
+    <form method="dialog"><button class="btn">Close</button></form>
+  </dialog>
+
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <h2 id="settingsTitle">Settings</h2>
+    <form method="dialog" class="settings">
+      <label><input type="checkbox" id="setTools" checked> Let the assistant use tools (calculator, clock)</label>
+      <label><input type="checkbox" id="setMemory" checked> Remember facts about me across conversations</label>
+      <label for="setTemp">Creativity <span id="tempValue">0.7</span></label>
+      <input type="range" id="setTemp" min="0" max="1.5" step="0.1" value="0.7">
+      <label for="setSystem">Custom instructions for new chats</label>
+      <textarea id="setSystem" rows="4" maxlength="4000" placeholder="For example: answer briefly, I'm a Rust developer."></textarea>
+      <button class="btn">Done</button>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

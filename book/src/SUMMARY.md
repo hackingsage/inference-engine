@@ -58,6 +58,10 @@
 - [CI and Publishing](ship/ci.md)
 - [Where to Go Next](ship/next.md)
 
+# Part VII: Advanced
+
+- [Making It Feel Like ChatGPT](advanced/chat-app.md)
+
 ---
 
 [Glossary](appendix/glossary.md)

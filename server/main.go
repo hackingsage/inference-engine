@@ -26,6 +26,8 @@ func main() {
 	slots := flag.Int("slots", 8, "requests sent to the engine at once (match the engine's --max-seqs)")
 	maxQueue := flag.Int("max-queue", 16, "requests allowed to wait for the engine before returning 429")
 	maxTokens := flag.Int("max-tokens", 1024, "upper bound (and default) for max_tokens")
+	dataDir := flag.String("data", "data", "where the chat app stores conversations and memory")
+	chatCtx := flag.Int("chat-ctx", 3072, "token budget (prompt + answer) for chat app requests")
 	flag.Parse()
 
 	tmpl, ok := templates[*tmplName]
@@ -39,13 +41,30 @@ func main() {
 		tmpl:     tmpl,
 		model:    *model,
 		maxToken: *maxTokens,
+		chat:     chatConfig{ctxTokens: *chatCtx, maxNew: 512},
 	}
+	store, err := NewChatStore(*dataDir)
+	if err != nil {
+		slog.Error("chat store", "err", err)
+		os.Exit(1)
+	}
+	s.store = store
 
 	mux := http.NewServeMux() // Go 1.22+ patterns include the method
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
+
+	// The chat app (chat.go): a web UI plus a small JSON API over stored conversations.
+	mux.Handle("GET /", http.FileServerFS(webFS))
+	mux.HandleFunc("GET /api/conversations", s.handleListConversations)
+	mux.HandleFunc("POST /api/conversations", s.handleCreateConversation)
+	mux.HandleFunc("GET /api/conversations/{id}", s.handleGetConversation)
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleDeleteConversation)
+	mux.HandleFunc("POST /api/conversations/{id}/messages", s.handleSendMessage)
+	mux.HandleFunc("GET /api/memory", s.handleListMemory)
+	mux.HandleFunc("DELETE /api/memory/{id}", s.handleForget)
 
 	srv := &http.Server{
 		Addr:    *addr,

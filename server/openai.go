@@ -27,6 +27,9 @@ type Server struct {
 
 	requests, failures, rejected, tokens atomic.Int64
 	ttft, duration, queueWait            histogram // latency distributions for /metrics
+
+	store *ChatStore // the chat app's conversations and memory (chat.go)
+	chat  chatConfig
 }
 
 // StopList accepts OpenAI's `stop`, which may be a string or an array of strings.
