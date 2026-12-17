@@ -19,7 +19,7 @@ Message = dict[str, str]
 class ChatClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8080/v1", model: str = "local",
                  temperature: float = 0.2, max_tokens: int = 512, timeout: float = 600,
-                 json_mode: bool = False):
+                 json_mode: bool = False, api_key: str | None = None):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.temperature = temperature  # low: agents need consistent formatting more than creativity
@@ -31,6 +31,7 @@ class ChatClient:
         # Distributed tracing (W3C Trace Context): one trace per client, i.e. per agent run, and one
         # span per LLM call. The gateway and the engine hang their spans under ours.
         self.trace_id = secrets.token_hex(16)
+        self.api_key = api_key or os.environ.get("IE_API_KEY")  # only if the gateway runs with -api-keys
 
     def __call__(self, messages: list[dict], tools: list[dict] | None = None) -> str | dict:
         """Without tools: the reply text. With tools (native tool calling): the whole assistant
@@ -48,6 +49,8 @@ class ChatClient:
         body = json.dumps(payload).encode()
         span_id, start = secrets.token_hex(8), time.time_ns()
         headers = {"Content-Type": "application/json", "traceparent": f"00-{self.trace_id}-{span_id}-01"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url, data=body, headers=headers)
         error = None
         try:
