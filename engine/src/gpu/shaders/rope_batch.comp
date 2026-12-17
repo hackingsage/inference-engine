@@ -1,0 +1,45 @@
+#version 450
+// ANCHOR: rope_batch
+// rope.comp for a batch of n tokens at positions p0..p0+n: RoPE on q (in place) and k, then K and V
+// into this layer's cache. One invocation per (token, pair). The CPU writes each token's (cos, sin)
+// table into `cs` before the submit. Decode runs it with n = 1, batched prefill with a whole chunk.
+// With KV_F16 defined, the cache holds f16 pairs packed into one uint: half the bytes of f32.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Meta { uint p0; uint n_tok; };
+layout(std430, set = 0, binding = 1) readonly buffer CS { vec2 cs[]; };   // [n][head_pairs]
+layout(std430, set = 0, binding = 2) buffer Q { vec2 q[]; };              // [n][q_pairs]
+layout(std430, set = 0, binding = 3) readonly buffer K { vec2 k[]; };     // [n][kv_pairs]
+layout(std430, set = 0, binding = 4) readonly buffer V { vec2 v[]; };
+#ifdef KV_F16
+layout(std430, set = 0, binding = 5) buffer KC { uint kc[]; };            // [ctx][kv_pairs] half2
+layout(std430, set = 0, binding = 6) buffer VC { uint vc[]; };
+#define STORE(x) packHalf2x16(x)
+#else
+layout(std430, set = 0, binding = 5) buffer KC { vec2 kc[]; };            // [ctx][kv_pairs] vec2
+layout(std430, set = 0, binding = 6) buffer VC { vec2 vc[]; };
+#define STORE(x) (x)
+#endif
+
+layout(push_constant) uniform Params { uint q_pairs; uint kv_pairs; uint head_pairs; } p;
+
+vec2 rotate(vec2 ab, vec2 c) {
+    return vec2(ab.x * c.x - ab.y * c.y, ab.x * c.y + ab.y * c.x);  // exactly model.rs's rope()
+}
+
+void main() {
+    uint per = p.q_pairs + p.kv_pairs;   // pairs per token
+    uint i = gl_GlobalInvocationID.x;
+    uint t = i / per;
+    uint j = i % per;
+    if (t >= n_tok) { return; }          // the grid is sized for a full chunk; this one may be shorter
+    if (j < p.q_pairs) {
+        q[t * p.q_pairs + j] = rotate(q[t * p.q_pairs + j], cs[t * p.head_pairs + j % p.head_pairs]);
+    } else {
+        j -= p.q_pairs;
+        uint row = (p0 + t) * p.kv_pairs;               // this token's row in the cache
+        kc[row + j] = STORE(rotate(k[t * p.kv_pairs + j], cs[t * p.head_pairs + j % p.head_pairs]));
+        vc[row + j] = STORE(v[t * p.kv_pairs + j]);
+    }
+}
+// ANCHOR_END: rope_batch

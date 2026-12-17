@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use super::{
-    ADD_SPV, ATTENTION_SPV, Buffer, Gpu, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_SPV,
-    SILU_MUL_SPV, Timing, barrier, grid, upload,
+    ADD_SPV, ATTENTION_SPLIT_F16_SPV, ATTENTION_SPLIT_SPV, ATTENTION_SPV, ATTN_MERGE_SPV, Buffer, Gpu, MATMAT_Q4_K_SPV,
+    MATMAT_Q6_K_SPV, MATMAT_Q8_0_SPV, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_BATCH_F16_SPV,
+    ROPE_BATCH_SPV, ROPE_SPV, SILU_MUL_SPV, Timing, barrier, grid, upload,
 };
 use crate::gguf::{DType, Gguf, Result};
 use crate::model::{Config, Model, State};
@@ -42,8 +43,17 @@ enum Op {
     Attention,
     Add,
     SiluMul,
+    // "Making the GPU Win": batched prefill, split attention, f16 KV cache.
+    RopeBatch,
+    RopeBatchF16,
+    AttnSplit,
+    AttnSplitF16,
+    AttnMerge,
+    MatMatQ8_0,
+    MatMatQ4K,
+    MatMatQ6K,
 }
-const PROGRAMS: [(&[u8], u32, u32); 8] = [
+const PROGRAMS: [(&[u8], u32, u32); 16] = [
     (MATVEC_Q8_0_SPV, 4, 2),
     (MATVEC_Q4_K_SPV, 3, 2),
     (MATVEC_Q6_K_SPV, 4, 2),
@@ -52,6 +62,14 @@ const PROGRAMS: [(&[u8], u32, u32); 8] = [
     (ATTENTION_SPV, 5, 4),
     (ADD_SPV, 3, 1),
     (SILU_MUL_SPV, 2, 1),
+    (ROPE_BATCH_SPV, 7, 3),
+    (ROPE_BATCH_F16_SPV, 7, 3),
+    (ATTENTION_SPLIT_SPV, 6, 5),
+    (ATTENTION_SPLIT_F16_SPV, 6, 5),
+    (ATTN_MERGE_SPV, 4, 2),
+    (MATMAT_Q8_0_SPV, 5, 2),
+    (MATMAT_Q4_K_SPV, 4, 2),
+    (MATMAT_Q6_K_SPV, 5, 2),
 ];
 // ANCHOR_END: program
 
@@ -130,6 +148,31 @@ struct Step {
 }
 // ANCHOR_END: step
 
+// ANCHOR: opts
+/// How to build a `GpuModel`. `Opts::CLASSIC` is "The Whole Forward Pass on the GPU" exactly; the
+/// other fields switch on "Making the GPU Win: Batched Prefill and Tiled Attention".
+#[derive(Clone, Copy, Debug)]
+pub struct Opts {
+    /// Decode attention: split each head's positions across this many workgroups
+    /// (attention_split.comp + attn_merge.comp). 0 = attention.comp, one workgroup per head.
+    pub splits: u32,
+    /// Store K and V as f16 (half the bytes and bandwidth of f32). Needs `splits > 0`.
+    pub kv_f16: bool,
+    /// Tokens per batched-prefill submit (0 = no batched prefill: `prefill` is unavailable).
+    pub chunk: usize,
+}
+
+impl Opts {
+    pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0 };
+    /// The defaults `gpu-generate` uses, picked by `engine gpu-bench` on the author's laptop.
+    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128 };
+}
+
+/// Splits per (token, head) in prefill attention. A chunk already has chunk x n_heads independent
+/// rows, so a few splits are enough to even out the long rows at the end of the chunk.
+const PREFILL_SPLITS: u32 = 4;
+// ANCHOR_END: opts
+
 // ANCHOR: gpu_model
 /// A Llama model living on the GPU: every weight uploaded once, a KV cache and activations in GPU
 /// buffers, and ONE command buffer that runs a whole token, recorded once and resubmitted per token.
@@ -140,8 +183,9 @@ pub struct GpuModel<'g, 'a> {
     /// The embedding table stays in the mmap: the CPU dequantizes one row per token (see `forward`).
     embd: Weight<'a>,
     rope_inv_freq: Vec<f32>,
-    cmd: vk::CommandBuffer,
-    pool: vk::DescriptorPool,
+    /// Recorded command buffers (decode, then batched prefill if `opts.chunk > 0`) and their pools.
+    cmds: Vec<vk::CommandBuffer>,
+    pools: Vec<vk::DescriptorPool>,
     programs: Vec<Program<'g>>,
     bufs: Vec<Buffer<'g>>,
     /// The buffers the CPU touches every token: residual stream in, position, RoPE table, logits out.
@@ -149,20 +193,30 @@ pub struct GpuModel<'g, 'a> {
     pos: usize,
     rope_cs: usize,
     logits: usize,
+    /// Batched prefill's input rows ([chunk][dim]) and RoPE table ([chunk][head_dim / 2] pairs).
+    px: usize,
+    pcs: usize,
+    pub opts: Opts,
     pub weight_bytes: usize,
+    pub kv_bytes: usize,
     pub dispatches: usize,
     pub barriers: usize,
+    pub prefill_dispatches: usize,
 }
 // ANCHOR_END: gpu_model
 
 impl<'g, 'a> GpuModel<'g, 'a> {
-    pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize) -> Result<GpuModel<'g, 'a>> {
+    pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize, opts: Opts) -> Result<GpuModel<'g, 'a>> {
         let c = model.cfg.clone();
         let ctx = ctx.min(c.max_ctx);
         let (hd, q_dim, kv_dim) = (c.head_dim, c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
         if hd % 64 != 0 || hd > 256 {
             return Err(format!("attention.comp needs head_dim = 64, 128, 192 or 256, not {hd}").into());
         }
+        if opts.kv_f16 && opts.splits == 0 {
+            return Err("an f16 KV cache needs the split attention shader (splits > 0)".into());
+        }
+        let kv_elem = if opts.kv_f16 { 2 } else { 4 }; // bytes per cached K or V value
         let max_x = gpu.props.limits.max_compute_work_group_count[0];
 
         let mut bufs: Vec<Buffer<'g>> = Vec::new();
@@ -181,7 +235,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         let hb = add(gpu.buffer(c.hidden_dim * 4)?);
         let hb2 = add(gpu.buffer(c.hidden_dim * 4)?);
         let logits = add(gpu.buffer(c.vocab_size * 4)?);
-        let pos = add(gpu.buffer(4)?); // u32, written by the CPU before every submit
+        let pos = add(gpu.buffer(8)?); // u32 position (and a token count, 1), written before every submit
         let rope_cs = add(gpu.buffer(hd * 4)?); // (cos, sin) per pair, likewise
         // ANCHOR_END: buffers
         drop(add);
@@ -234,8 +288,8 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             let attn_norm = vector(gpu, &mut bufs, &layer.attn_norm)?;
             let ffn_norm = vector(gpu, &mut bufs, &layer.ffn_norm)?;
             let kc = bufs.len();
-            bufs.push(gpu.buffer(ctx * kv_dim * 4)?); // this layer's K cache: [ctx][kv_dim] f32
-            bufs.push(gpu.buffer(ctx * kv_dim * 4)?); // and V cache
+            bufs.push(gpu.buffer(ctx * kv_dim * kv_elem)?); // this layer's K cache: [ctx][kv_dim] f32 (or f16)
+            bufs.push(gpu.buffer(ctx * kv_dim * kv_elem)?); // and V cache
             let vc = kc + 1;
 
             // ---- attention ----                           wait = "needs the previous step's output"
@@ -296,6 +350,108 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         steps.push(matvec(&mut bufs, &model.output, xb, logits, true)?);
         // ANCHOR_END: record_layer
 
+        // ANCHOR: rewrite
+        // The steps above are the previous chapter's decode graph. Batched prefill is the same graph
+        // with a chunk of tokens instead of one, so it's built by rewriting those steps; and with
+        // `splits > 0`, decode's attention step is rewritten into split + merge too.
+        let chunk = opts.chunk;
+        let splits_max = (opts.splits as usize).max(PREFILL_SPLITS as usize * chunk);
+        let ml = bufs.len();
+        bufs.push(gpu.buffer(c.n_heads * splits_max * 8)?); // partial (m, l) per (token, head, split)
+        bufs.push(gpu.buffer(c.n_heads * splits_max * hd * 4)?); // partial acc
+        let pacc = ml + 1;
+        let kv_bytes = 2 * c.n_layers * ctx * kv_dim * kv_elem;
+        let (rope_op, split_op) =
+            if opts.kv_f16 { (Op::RopeBatchF16, Op::AttnSplitF16) } else { (Op::RopeBatch, Op::AttnSplit) };
+        // ANCHOR: split_steps
+        // `split`: an Attention step (bufs pos, q, kc, vc, out) as split + merge for `n` tokens.
+        let split = |st: &Step, q: usize, out: usize, n: usize, s: u32| -> [Step; 2] {
+            let (kc, vc) = (st.bufs[2], st.bufs[3]);
+            let mut push = st.push.clone();
+            push.push(s);
+            [
+                Step {
+                    op: split_op,
+                    bufs: vec![pos, q, kc, vc, ml, pacc],
+                    groups: [s * c.n_heads as u32, n as u32],
+                    push,
+                    wait: true,
+                },
+                Step {
+                    op: Op::AttnMerge,
+                    bufs: vec![pos, ml, pacc, out],
+                    groups: [c.n_heads as u32, n as u32],
+                    push: vec![hd as u32, s],
+                    wait: true,
+                },
+            ]
+        };
+
+        // ANCHOR_END: split_steps
+
+        // ANCHOR: prefill_graph
+        let mut prefill = Vec::new();
+        let (mut px, mut pcs) = (0, 0);
+        if chunk > 0 {
+            // Chunk-sized twins of the decode activations: [chunk][width], token-major.
+            let mut twin = std::collections::HashMap::new();
+            for (b, width) in [(x, c.dim), (xb, c.dim), (q, q_dim), (k, kv_dim), (v, kv_dim), (att, q_dim), (hb, c.hidden_dim), (hb2, c.hidden_dim), (rope_cs, hd)] {
+                bufs.push(gpu.buffer(chunk * width * 4)?);
+                twin.insert(b, bufs.len() - 1);
+            }
+            (px, pcs) = (twin[&x], twin[&rope_cs]);
+            let tw = |b: usize| twin.get(&b).copied().unwrap_or(b); // weights, norms, caches: shared
+            let rows_wide = |n: usize| [n.div_ceil(64) as u32, 1];
+            // Every step but the last two (final norm, output head): prefill only fills the KV cache.
+            for st in &steps[..steps.len() - 2] {
+                let bufs: Vec<usize> = st.bufs.iter().map(|&b| tw(b)).collect();
+                let mut next = Step { op: st.op, bufs, groups: st.groups, push: st.push.clone(), wait: st.wait };
+                match st.op {
+                    Op::RmsNorm => next.groups = [chunk as u32, 1], // one workgroup per row
+                    Op::MatVecQ8_0 | Op::MatVecQ4K | Op::MatVecQ6K => {
+                        next.op = match st.op {
+                            Op::MatVecQ8_0 => Op::MatMatQ8_0,
+                            Op::MatVecQ4K => Op::MatMatQ4K,
+                            _ => Op::MatMatQ6K,
+                        };
+                        next.bufs.push(pos); // the token count lives next to the position
+                        next.groups = [st.push[0].div_ceil(128), chunk.div_ceil(64) as u32];
+                    }
+                    Op::Rope => {
+                        next.op = rope_op;
+                        next.groups = rows_wide(chunk * (q_dim + kv_dim) / 2);
+                    }
+                    Op::Attention => {
+                        prefill.extend(split(st, tw(q), tw(att), chunk, PREFILL_SPLITS));
+                        continue;
+                    }
+                    Op::Add | Op::SiluMul => {
+                        next.push[0] *= chunk as u32;
+                        next.groups = rows_wide(next.push[0] as usize);
+                    }
+                    other => unreachable!("{other:?} in the decode graph"),
+                }
+                prefill.push(next);
+            }
+            if prefill.iter().any(|s| s.groups[0] > max_x) {
+                return Err(format!("chunk {chunk} needs more than {max_x} workgroups in one dimension").into());
+            }
+        }
+        // ANCHOR_END: prefill_graph
+        // ANCHOR: decode_split
+        if opts.splits > 0 {
+            let old = std::mem::take(&mut steps);
+            for st in old {
+                match st.op {
+                    Op::Rope => steps.push(Step { op: rope_op, ..st }),
+                    Op::Attention => steps.extend(split(&st, q, att, 1, opts.splits)),
+                    _ => steps.push(st),
+                }
+            }
+        }
+        // ANCHOR_END: decode_split
+        // ANCHOR_END: rewrite
+
         let programs =
             PROGRAMS.iter().map(|&(spv, nb, pw)| Program::new(gpu, spv, nb, pw)).collect::<Result<Vec<_>>>()?;
         let mut gm = GpuModel {
@@ -303,20 +459,28 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             ctx,
             embd: model.tok_embd,
             rope_inv_freq: model.rope_inv_freq.clone(),
-            cmd: vk::CommandBuffer::null(),
-            pool: vk::DescriptorPool::null(),
+            cmds: Vec::new(),
+            pools: Vec::new(),
             programs,
             bufs,
             x,
             pos,
             rope_cs,
             logits,
+            px,
+            pcs,
+            opts,
             weight_bytes,
+            kv_bytes,
             dispatches: steps.len(),
             barriers: steps.iter().filter(|s| s.wait).count(),
+            prefill_dispatches: prefill.len(),
             cfg: c,
         };
         gm.record(&steps)?;
+        if chunk > 0 {
+            gm.record(&prefill)?;
+        }
         Ok(gm)
     }
 
@@ -334,12 +498,13 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         // SAFETY: every handle is from `d`; create-infos point at locals. Handles stored in `self`
         // are destroyed by Drop even if a later step fails. The command buffer is new, so not in use.
         unsafe {
-            self.pool = d.create_descriptor_pool(
+            let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(steps.len() as u32).pool_sizes(&sizes),
                 None,
             )?;
+            self.pools.push(pool);
             let sets = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts),
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
             )?;
             let infos: Vec<Vec<[vk::DescriptorBufferInfo; 1]>> = steps
                 .iter()
@@ -366,10 +531,10 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             }
             d.update_descriptor_sets(&writes, &[]);
 
-            self.cmd = d.allocate_command_buffers(
+            let cmd = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1),
             )?[0];
-            let cmd = self.cmd;
+            self.cmds.push(cmd);
             // No ONE_TIME_SUBMIT: this buffer is submitted once per token, for the model's lifetime.
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
             if ts {
@@ -409,25 +574,56 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         assert!(pos < self.ctx, "position {pos} beyond allocated context {}", self.ctx);
         let mut row = vec![0f32; self.cfg.dim];
         dequant_row(self.embd.dtype, self.embd.row(token as usize), &mut row);
-        // Same f32 expression as Model::rope, so both backends rotate by bit-identical angles.
-        let cs: Vec<f32> = self
-            .rope_inv_freq
+        // The previous submit has finished (submit waits for its fence), so the GPU isn't using these.
+        self.bufs[self.x].write_f32(&row);
+        self.bufs[self.pos].write(&[pos as u32, 1].map(u32::to_le_bytes).concat()); // position, 1 token
+        let cs = self.rope_cs(pos);
+        self.bufs[self.rope_cs].write_f32(&cs);
+        // SAFETY: `cmds[0]` was fully recorded by `record`, belongs to this device, isn't in use
+        // (every submit waits), and writes timestamps 0 and 1 whenever the query pool exists.
+        let t = unsafe { self.gpu.submit(self.cmds[0])? };
+        Ok((self.bufs[self.logits].read_f32(self.cfg.vocab_size), t))
+    }
+    // ANCHOR_END: forward
+
+    /// RoPE's (cos, sin) for every pair of a head at `pos`. Same f32 expression as Model::rope, so
+    /// both backends rotate by bit-identical angles.
+    fn rope_cs(&self, pos: usize) -> Vec<f32> {
+        self.rope_inv_freq
             .iter()
             .flat_map(|&inv| {
                 let (sin, cos) = (pos as f32 * inv).sin_cos();
                 [cos, sin]
             })
-            .collect();
-        // The previous submit has finished (submit waits for its fence), so the GPU isn't using these.
-        self.bufs[self.x].write_f32(&row);
-        self.bufs[self.pos].write(&(pos as u32).to_le_bytes());
-        self.bufs[self.rope_cs].write_f32(&cs);
-        // SAFETY: `cmd` was fully recorded by `record`, belongs to this device, isn't in use (every
-        // submit waits), and writes timestamps 0 and 1 whenever the query pool exists.
-        let t = unsafe { self.gpu.submit(self.cmd)? };
-        Ok((self.bufs[self.logits].read_f32(self.cfg.vocab_size), t))
+            .collect()
     }
-    // ANCHOR_END: forward
+
+    // ANCHOR: prefill
+    /// Batched prefill: put `tokens` (at positions start..) into the KV cache, `opts.chunk` tokens
+    /// per submit. No logits: run the prompt's last token through `forward` for those. Returns the
+    /// GPU time (timestamps) summed over the submits.
+    pub fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<Duration> {
+        let (chunk, dim) = (self.opts.chunk, self.cfg.dim);
+        assert!(chunk > 0, "built without a batched-prefill command buffer (opts.chunk = 0)");
+        assert!(start + tokens.len() <= self.ctx, "prefill beyond allocated context {}", self.ctx);
+        let mut gpu_time = Duration::ZERO;
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            let p0 = start + i * chunk;
+            let mut rows = vec![0f32; part.len() * dim];
+            for (t, &tok) in part.iter().enumerate() {
+                dequant_row(self.embd.dtype, self.embd.row(tok as usize), &mut rows[t * dim..][..dim]);
+            }
+            let cs: Vec<f32> = (0..part.len()).flat_map(|t| self.rope_cs(p0 + t)).collect();
+            self.bufs[self.px].write_f32(&rows);
+            self.bufs[self.pos].write(&[p0 as u32, part.len() as u32].map(u32::to_le_bytes).concat());
+            self.bufs[self.pcs].write_f32(&cs);
+            // SAFETY: as in `forward`; `cmds[1]` exists because chunk > 0.
+            let t = unsafe { self.gpu.submit(self.cmds[1])? };
+            gpu_time += t.gpu.unwrap_or(t.wall);
+        }
+        Ok(gpu_time)
+    }
+    // ANCHOR_END: prefill
 }
 
 impl Drop for GpuModel<'_, '_> {
@@ -437,15 +633,17 @@ impl Drop for GpuModel<'_, '_> {
         unsafe {
             let d = &self.gpu.device;
             let _ = d.device_wait_idle();
-            if self.cmd != vk::CommandBuffer::null() {
-                d.free_command_buffers(self.gpu.pool, &[self.cmd]);
+            if !self.cmds.is_empty() {
+                d.free_command_buffers(self.gpu.pool, &self.cmds);
             }
-            d.destroy_descriptor_pool(self.pool, None);
+            for &pool in &self.pools {
+                d.destroy_descriptor_pool(pool, None);
+            }
         }
     }
 }
 
-fn argmax(v: &[f32]) -> u32 {
+pub(super) fn argmax(v: &[f32]) -> u32 {
     v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
 }
 
@@ -454,6 +652,8 @@ fn argmax(v: &[f32]) -> u32 {
 struct Run {
     tokens: Vec<u32>,
     logits: Vec<Vec<f32>>,
+    /// The position `logits[0]` belongs to: 0, or the prompt's last token after a batched prefill.
+    first_logits: usize,
     prompt_len: usize,
     prefill: Duration,
     decode: Duration,
@@ -461,7 +661,8 @@ struct Run {
 }
 
 // ANCHOR: greedy
-/// Greedy generation on the GPU. Prefill is just the decode step, token by token.
+/// Greedy generation on the GPU. Prefill is just the decode step, token by token (unless the model
+/// was built with a prefill chunk: then all prompt tokens but the last go through `prefill`).
 fn run_gpu(
     gm: &mut GpuModel,
     tok: &Tokenizer,
@@ -470,9 +671,12 @@ fn run_gpu(
     keep_logits: bool,
     mut on_text: impl FnMut(&str),
 ) -> Result<Run> {
+    let batched = gm.opts.chunk > 0 && prompt.len() > 1;
+    let first = if batched { prompt.len() - 1 } else { 0 };
     let mut run = Run {
         tokens: Vec::new(),
         logits: Vec::new(),
+        first_logits: first,
         prompt_len: prompt.len(),
         prefill: Duration::ZERO,
         decode: Duration::ZERO,
@@ -480,8 +684,12 @@ fn run_gpu(
     };
     let mut utf8 = Utf8Stream::default();
     let t0 = Instant::now();
-    let mut id = prompt[0];
-    for pos in 0..gm.ctx {
+    if batched {
+        gm.prefill(&prompt[..first], 0)?;
+        run.tokens.extend_from_slice(&prompt[..first]);
+    }
+    let mut id = prompt[first];
+    for pos in first..gm.ctx {
         if pos == prompt.len() {
             run.prefill = t0.elapsed();
         }
@@ -568,7 +776,7 @@ impl<'m, 'a> Reference<'m, 'a> {
 // ANCHOR_END: reference
 
 /// max |a - b| relative to max |b|: per-element relative error is meaningless for logits near zero.
-fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn rel_err(a: &[f32], b: &[f32]) -> f32 {
     let abs = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     abs / b.iter().fold(0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE)
 }
@@ -594,13 +802,15 @@ fn check_against_cpu(model: &Model, ctx: usize, run: &Run, verbose: bool) -> (Ch
     let mut reference = Reference::new(model, ctx);
     let mut ck = Check::default();
     let mut decode = Duration::ZERO;
-    for (pos, (&id, gpu)) in run.tokens.iter().zip(&run.logits).enumerate() {
+    for (pos, &id) in run.tokens.iter().enumerate() {
         let t = Instant::now();
         let cpu = model.forward(&mut s, id, pos);
         if pos >= run.prompt_len {
             decode += t.elapsed();
         }
         let exact = reference.forward(id, pos);
+        // After a batched prefill the GPU has no logits for the prompt (but the caches are filled).
+        let Some(gpu) = pos.checked_sub(run.first_logits).and_then(|i| run.logits.get(i)) else { continue };
         let abs = cpu.iter().zip(gpu).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         let (gc, gr, cr) = (rel_err(gpu, cpu), rel_err(gpu, &exact), rel_err(cpu, &exact));
         let (a_cpu, a_gpu, a_ref) = (argmax(cpu), argmax(gpu), argmax(&exact));
@@ -626,15 +836,16 @@ fn per_s(n: usize, t: Duration) -> f64 {
     n as f64 / t.as_secs_f64().max(1e-9)
 }
 
-/// `engine gpu-generate --model m.gguf --prompt "..." [--max-tokens N] [--ctx N] [--check 1]`.
-/// With `check`, the CPU then runs the same tokens: logits are compared and its decode is timed.
-pub fn generate(path: &Path, prompt: &str, max_tokens: usize, ctx: usize, check: bool) -> Result<()> {
+/// `engine gpu-generate --model m.gguf --prompt "..." [--max-tokens N] [--ctx N] [--check 1]`
+/// `[--splits S --kv-f16 0|1 --chunk N]` (see `Opts`). With `check`, the CPU then runs the same
+/// tokens: logits are compared and its decode is timed.
+pub fn generate(path: &Path, prompt: &str, max_tokens: usize, ctx: usize, check: bool, opts: Opts) -> Result<()> {
     let gpu = Gpu::new()?;
     let g = Gguf::open(path)?;
     let model = Model::load(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let t = Instant::now();
-    let mut gm = GpuModel::new(&gpu, &model, ctx)?;
+    let mut gm = GpuModel::new(&gpu, &model, ctx, opts)?;
     eprintln!(
         "{}: uploaded {:.0} MB of weights in {:.0} ms | ctx {} | {} dispatches, {} barriers, 1 submit per token",
         gpu.name(),
@@ -644,6 +855,7 @@ pub fn generate(path: &Path, prompt: &str, max_tokens: usize, ctx: usize, check:
         gm.dispatches,
         gm.barriers
     );
+    eprintln!("{opts:?} | KV cache {:.0} MB | prefill: {} dispatches per chunk", gm.kv_bytes as f64 / 1e6, gm.prefill_dispatches);
     let ids = tok.encode(prompt);
     if ids.is_empty() || ids.len() >= gm.ctx {
         return Err(format!("prompt is {} tokens, context is {}", ids.len(), gm.ctx).into());
@@ -714,7 +926,7 @@ mod tests {
             let g = Gguf::open(&path).unwrap();
             let model = Model::load(&g).unwrap();
             let tok = Tokenizer::from_gguf(&g).unwrap();
-            let mut gm = GpuModel::new(&gpu, &model, 256).unwrap();
+            let mut gm = GpuModel::new(&gpu, &model, 256, Opts::CLASSIC).unwrap();
             let ids = tok.encode("Once upon a time, a small robot"); // no early end-of-text on either model
             let run = run_gpu(&mut gm, &tok, &ids, 22 - ids.len(), true, |_| {}).unwrap();
             let (ck, _) = check_against_cpu(&model, 256, &run, false);
@@ -727,4 +939,45 @@ mod tests {
         }
     }
     // ANCHOR_END: test
+
+    // ANCHOR: test_fast
+    /// Batched prefill (three chunks of 16, the last one partial), split attention, and both KV
+    /// cache types, against the f32 reference. Same requirements and skips as the test above.
+    #[test]
+    #[ignore]
+    fn gpu_batched_prefill_and_split_attention_match_reference() {
+        let gpu = match Gpu::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipping: {e}"),
+        };
+        for file in ["smollm2-360m-instruct-q8_0.gguf", "smollm2-1.7b-instruct-q4_k_m.gguf"] {
+            let path = Path::new("../models").join(file);
+            if !path.exists() {
+                eprintln!("skipping {file}: not found");
+                continue;
+            }
+            let g = Gguf::open(&path).unwrap();
+            let model = Model::load(&g).unwrap();
+            let tok = Tokenizer::from_gguf(&g).unwrap();
+            let ids = tok.encode(
+                "Once upon a time, in a quiet town by the sea, there lived a small robot who loved to \
+                 collect shells. Every single morning it walked slowly along the beach and",
+            );
+            assert!(ids.len() > 32 && ids.len() < 48, "{} prompt tokens: want 3 chunks of 16", ids.len());
+            // f16 rounds every cached K and V value (~3 decimal digits): the error vs the f32
+            // reference grows from ~1e-6 to ~4e-4 (measured), still 50x below the CPU's int8 error.
+            for (kv_f16, tol) in [(false, 1e-3), (true, 3e-3)] {
+                let opts = Opts { splits: 8, kv_f16, chunk: 16 };
+                let mut gm = GpuModel::new(&gpu, &model, 256, opts).unwrap();
+                let run = run_gpu(&mut gm, &tok, &ids, 6, true, |_| {}).unwrap();
+                let (ck, _) = check_against_cpu(&model, 256, &run, false);
+                eprintln!("{file} {opts:?}: {ck:?}");
+                assert_eq!(ck.steps, 7, "{file}: logits for the last prompt token + 6 generated");
+                assert!(ck.max_rel_gpu_ref < tol, "{file} {opts:?}: {ck:?}");
+                assert!(ck.max_rel_gpu_cpu < 0.2, "{file} {opts:?}: {ck:?}");
+                assert_eq!(ck.argmax_gpu_ref, ck.steps, "{file} {opts:?}: {ck:?}");
+            }
+        }
+    }
+    // ANCHOR_END: test_fast
 }

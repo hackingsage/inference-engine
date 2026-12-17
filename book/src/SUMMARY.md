@@ -51,6 +51,7 @@
 - [Q6_K, GPU Timestamps and One Whole Layer](gpu/q6k-and-timing.md)
 - [Designing the Backend Seam](gpu/backend-seam.md)
 - [The Whole Forward Pass on the GPU](gpu/gpu-forward.md)
+- [Making the GPU Win: Batched Prefill and Tiled Attention](advanced/gpu-batched.md)
 
 # Part VI: Shipping
 

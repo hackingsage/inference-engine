@@ -8,10 +8,12 @@
 //! Ownership: `Gpu` owns the instance and device. `Buffer` and `Kernel` borrow the `Gpu`, so the
 //! borrow checker guarantees they are dropped (and their Vulkan objects destroyed) before it is.
 
+mod bench;
 mod cmd;
 mod forward;
+pub use bench::bench;
 pub use cmd::{info, test};
-pub use forward::generate;
+pub use forward::{Opts, generate};
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,14 @@ pub const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm
 pub const ROPE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
 pub const ATTENTION_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv"));
 pub const SILU_MUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_mul.spv"));
+pub const ROPE_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_batch.spv"));
+pub const ROPE_BATCH_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_batch_f16.spv"));
+pub const ATTENTION_SPLIT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention_split.spv"));
+pub const ATTENTION_SPLIT_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention_split_f16.spv"));
+pub const ATTN_MERGE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn_merge.spv"));
+pub const MATMAT_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q8_0.spv"));
+pub const MATMAT_Q4_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q4_k.spv"));
+pub const MATMAT_Q6_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q6_k.spv"));
 
 // ANCHOR: gpu
 /// One Vulkan device with one compute queue: everything needed to run a compute shader.
