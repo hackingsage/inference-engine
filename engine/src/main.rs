@@ -111,7 +111,11 @@ fn run() -> Result<()> {
                 opts,
             );
         }
-        "gpu-bench" => return gpu::bench(Path::new(args.req("model")?), args.num("prompt-tokens", 500)?),
+        "gpu-bench" => {
+            let d = gpu::Opts::FAST;
+            let fast = gpu::Opts { splits: args.num("splits", d.splits)?, kv_f16: true, chunk: args.num("chunk", d.chunk)? };
+            return gpu::bench(Path::new(args.req("model")?), args.num("prompt-tokens", 500)?, fast);
+        }
         _ => {}
     }
 

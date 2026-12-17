@@ -3,9 +3,9 @@
 // times by build.rs, with Q8_0, Q4_K or Q6_K defined; only `load4` (dequantize four weights) differs.
 //   W: the quantized matrix, rows x cols, in the same buffers the mat-vec shaders read
 //   X: [n_tok][cols] f32 activations, token-major       Y: [n_tok][rows] f32
-// One workgroup computes a 64 x 64 tile of Y: 64 rows (outputs) x 64 tokens. It walks the shared
-// dimension 32 at a time: dequantize a 64 x 32 slab of W and copy a 64 x 32 slab of X into shared
-// memory once, then every invocation reuses both from there for its own 4 x 4 block of Y.
+// One workgroup computes a 128 x 64 tile of Y: 128 rows (outputs) x 64 tokens. It walks the shared
+// dimension 32 at a time: dequantize a 128 x 32 slab of W and copy a 64 x 32 slab of X into shared
+// memory once, then every invocation reuses both from there for its own 8 x 4 block of Y.
 
 // ANCHOR: mm_decl
 layout(local_size_x = 256) in;
@@ -25,9 +25,10 @@ layout(std430, set = 0, binding = 4) readonly buffer Meta { uint p0; uint n_tok;
 
 layout(push_constant) uniform Params { uint rows; uint cols; } p;
 
-// ws[k * 16 + r / 4][r % 4] = W[row r][k], xs likewise for tokens: an invocation's 4 rows (or 4
-// tokens) at one k are one vec4, so the inner loop does two shared loads per 16 multiply-adds.
-shared vec4 ws[32 * 16];
+// ws[k * 32 + r / 4][r % 4] = W[row r][k], xs[k * 16 + t / 4][t % 4] = X[token t][k]: an
+// invocation's 4 rows (or 4 tokens) at one k are one vec4, so the inner loop does three shared
+// loads per 32 multiply-adds.
+shared vec4 ws[32 * 32];
 shared vec4 xs[32 * 16];
 // ANCHOR_END: mm_decl
 
@@ -84,38 +85,47 @@ vec4 load4(uint r, uint k) {
 // ANCHOR: mm_main
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint r0 = gl_WorkGroupID.x * 64u;             // first row of this tile
+    uint r0 = gl_WorkGroupID.x * 128u;            // first row of this tile
     uint t0 = gl_WorkGroupID.y * 64u;             // first token
     if (t0 >= n_tok) { return; }                  // the grid fits a full chunk; this one is shorter
-    uint lr = tid % 16u;                          // this invocation: rows r0 + 4lr .. +3,
-    uint lt = tid / 16u;                          //   tokens t0 + 4lt .. +3
+    uint lr = tid % 16u;                          // this invocation: rows r0 + 4lr .. +3 and the
+    uint lt = tid / 16u;                          //   same + 64, tokens t0 + 4lt .. +3
 
     vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));  // acc[token][row]
+    vec4 acc2[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));  // rows + 64
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
-        // 1. Stage the slabs. 64 rows x 8 groups of 4 weights = 512 load4s, two per invocation;
-        //    the same for X. Rows or tokens past the end load zeros.
-        for (uint e = 0u; e < 2u; e++) {
+        // 1. Stage the slabs: 128 rows x 8 groups of 4 weights = 1024 load4s, four per invocation,
+        //    then 64 tokens x 8 vec4s of X, two each. Rows or tokens past the end load zeros.
+        for (uint e = 0u; e < 4u; e++) {
             uint u = tid + 256u * e;
-            uint i = u / 8u;                      // row (or token) within the tile
+            uint i = u / 8u;                      // row within the tile
             uint kq = u % 8u;                     // which 4 of the 32 k's
             uint r = r0 + i;
             vec4 wv = (r < p.rows) ? load4(r, k0 + 4u * kq) : vec4(0.0);
+            for (uint c = 0u; c < 4u; c++) { ws[(4u * kq + c) * 32u + i / 4u][i % 4u] = wv[c]; }
+        }
+        for (uint e = 0u; e < 2u; e++) {
+            uint u = tid + 256u * e;
+            uint i = u / 8u;                      // token within the tile
+            uint kq = u % 8u;
             uint t = t0 + i;
             vec4 xv = (t < n_tok) ? x[(t * p.cols + k0) / 4u + kq] : vec4(0.0);
-            for (uint c = 0u; c < 4u; c++) {
-                ws[(4u * kq + c) * 16u + i / 4u][i % 4u] = wv[c];
-                xs[(4u * kq + c) * 16u + i / 4u][i % 4u] = xv[c];
-            }
+            for (uint c = 0u; c < 4u; c++) { xs[(4u * kq + c) * 16u + i / 4u][i % 4u] = xv[c]; }
         }
         barrier();
-        // 2. 32 k's x 16 multiply-adds, all from shared memory.
+        // 2. 32 k's x 32 multiply-adds (vec4 x 8), all from shared memory.
         for (uint k = 0u; k < 32u; k++) {
-            vec4 a = ws[k * 16u + lr];
+            vec4 a = ws[k * 32u + lr];
+            vec4 a2 = ws[k * 32u + lr + 16u];
             vec4 b = xs[k * 16u + lt];
             acc[0] += a * b.x;
             acc[1] += a * b.y;
             acc[2] += a * b.z;
             acc[3] += a * b.w;
+            acc2[0] += a2 * b.x;
+            acc2[1] += a2 * b.y;
+            acc2[2] += a2 * b.z;
+            acc2[3] += a2 * b.w;
         }
         barrier();                                // before the next slab overwrites ws and xs
     }
@@ -125,6 +135,7 @@ void main() {
         for (uint i = 0u; i < 4u; i++) {
             uint r = r0 + 4u * lr + i;
             if (t < n_tok && r < p.rows) { y[t * p.rows + r] = acc[j][i]; }
+            if (t < n_tok && r + 64u < p.rows) { y[t * p.rows + r + 64u] = acc2[j][i]; }
         }
     }
 }

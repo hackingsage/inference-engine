@@ -88,7 +88,8 @@ fn agree(a: &Decode, b: &Decode) -> (f32, usize) {
     (err, same)
 }
 
-pub fn bench(path: &Path, p: usize) -> Result<()> {
+/// `fast`: splits and chunk for the new configurations (`--splits`, `--chunk`; default `Opts::FAST`).
+pub fn bench(path: &Path, p: usize, fast: Opts) -> Result<()> {
     let gpu = Gpu::new()?;
     let g = Gguf::open(path)?;
     let model = Model::load(&g)?;
@@ -117,8 +118,7 @@ pub fn bench(path: &Path, p: usize) -> Result<()> {
     let (cpu_prefill, cpu_dec) = cpu(&model, &toks, p, &at, ctx);
     eprintln!("  cpu done ({:.0} s)", t.elapsed().as_secs_f64());
 
-    let s = Opts::FAST.splits;
-    let chunk = Opts::FAST.chunk;
+    let (s, chunk) = (fast.splits, fast.chunk);
     let configs = [
         ("GPU, previous chapter (1 workgroup/head, f32 KV)", Opts { chunk, ..Opts::CLASSIC }),
         ("GPU, split attention, f32 KV", Opts { splits: s, kv_f16: false, chunk }),

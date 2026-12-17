@@ -165,7 +165,7 @@ pub struct Opts {
 impl Opts {
     pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0 };
     /// The defaults `gpu-generate` uses, picked by `engine gpu-bench` on the author's laptop.
-    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 256 };
+    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128 };
 }
 
 /// Splits per (token, head) in prefill attention. A chunk already has chunk x n_heads independent
@@ -411,7 +411,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                             _ => Op::MatMatQ6K,
                         };
                         next.bufs.push(pos); // the token count lives next to the position
-                        next.groups = [st.push[0].div_ceil(64), chunk.div_ceil(64) as u32];
+                        next.groups = [st.push[0].div_ceil(128), chunk.div_ceil(64) as u32];
                     }
                     Op::Rope => {
                         next.op = rope_op;
@@ -932,4 +932,45 @@ mod tests {
         }
     }
     // ANCHOR_END: test
+
+    // ANCHOR: test_fast
+    /// Batched prefill (three chunks of 16, the last one partial), split attention, and both KV
+    /// cache types, against the f32 reference. Same requirements and skips as the test above.
+    #[test]
+    #[ignore]
+    fn gpu_batched_prefill_and_split_attention_match_reference() {
+        let gpu = match Gpu::new() {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipping: {e}"),
+        };
+        for file in ["smollm2-360m-instruct-q8_0.gguf", "smollm2-1.7b-instruct-q4_k_m.gguf"] {
+            let path = Path::new("../models").join(file);
+            if !path.exists() {
+                eprintln!("skipping {file}: not found");
+                continue;
+            }
+            let g = Gguf::open(&path).unwrap();
+            let model = Model::load(&g).unwrap();
+            let tok = Tokenizer::from_gguf(&g).unwrap();
+            let ids = tok.encode(
+                "Once upon a time, in a quiet town by the sea, there lived a small robot who loved to \
+                 collect shells. Every single morning it walked slowly along the beach and",
+            );
+            assert!(ids.len() > 32 && ids.len() < 48, "{} prompt tokens: want 3 chunks of 16", ids.len());
+            // f16 rounds every cached K and V value (~3 decimal digits): the error vs the f32
+            // reference grows from ~1e-6 to ~4e-4 (measured), still 50x below the CPU's int8 error.
+            for (kv_f16, tol) in [(false, 1e-3), (true, 3e-3)] {
+                let opts = Opts { splits: 8, kv_f16, chunk: 16 };
+                let mut gm = GpuModel::new(&gpu, &model, 256, opts).unwrap();
+                let run = run_gpu(&mut gm, &tok, &ids, 6, true, |_| {}).unwrap();
+                let (ck, _) = check_against_cpu(&model, 256, &run, false);
+                eprintln!("{file} {opts:?}: {ck:?}");
+                assert_eq!(ck.steps, 7, "{file}: logits for the last prompt token + 6 generated");
+                assert!(ck.max_rel_gpu_ref < tol, "{file} {opts:?}: {ck:?}");
+                assert!(ck.max_rel_gpu_cpu < 0.2, "{file} {opts:?}: {ck:?}");
+                assert_eq!(ck.argmax_gpu_ref, ck.steps, "{file} {opts:?}: {ck:?}");
+            }
+        }
+    }
+    // ANCHOR_END: test_fast
 }
