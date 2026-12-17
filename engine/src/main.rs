@@ -5,7 +5,7 @@
 //!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
 //!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
-//!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU
+//!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
@@ -96,14 +96,22 @@ fn run() -> Result<()> {
         "gpu-info" => return gpu::info(),
         "gpu-test" => return gpu::test(Path::new(args.req("model")?)),
         "gpu-generate" => {
+            let d = gpu::Opts::FAST;
+            let opts = gpu::Opts {
+                splits: args.num("splits", d.splits)?,
+                kv_f16: args.num("kv-f16", d.kv_f16 as u8)? != 0,
+                chunk: args.num("chunk", d.chunk)?,
+            };
             return gpu::generate(
                 Path::new(args.req("model")?),
                 args.req("prompt")?,
                 args.num("max-tokens", 64)?,
                 args.num("ctx", 1024)?,
                 args.get("check").is_some_and(|v| v != "0"),
+                opts,
             );
         }
+        "gpu-bench" => return gpu::bench(Path::new(args.req("model")?), args.num("prompt-tokens", 500)?),
         _ => {}
     }
 

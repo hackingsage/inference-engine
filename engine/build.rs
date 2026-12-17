@@ -16,19 +16,41 @@ mod shaders {
     use naga::front::glsl;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-    pub const NAMES: [&str; 8] =
-        ["add", "matvec_q8_0", "matvec_q4_k", "matvec_q6_k", "rmsnorm", "rope", "attention", "silu_mul"];
+    /// (output name, source file, preprocessor defines). One source can become several shaders:
+    /// matmat.comp is compiled once per weight type, rope and attention once per KV-cache type.
+    pub const SHADERS: [(&str, &str, &[&str]); 16] = [
+        ("add", "add", &[]),
+        ("matvec_q8_0", "matvec_q8_0", &[]),
+        ("matvec_q4_k", "matvec_q4_k", &[]),
+        ("matvec_q6_k", "matvec_q6_k", &[]),
+        ("rmsnorm", "rmsnorm", &[]),
+        ("rope", "rope", &[]),
+        ("attention", "attention", &[]),
+        ("silu_mul", "silu_mul", &[]),
+        // "Making the GPU Win": batched prefill, split attention, f16 KV cache.
+        ("rope_batch", "rope_batch", &[]),
+        ("rope_batch_f16", "rope_batch", &["KV_F16"]),
+        ("attention_split", "attention_split", &[]),
+        ("attention_split_f16", "attention_split", &["KV_F16"]),
+        ("attn_merge", "attn_merge", &[]),
+        ("matmat_q8_0", "matmat", &["Q8_0"]),
+        ("matmat_q4_k", "matmat", &["Q4_K"]),
+        ("matmat_q6_k", "matmat", &["Q6_K"]),
+    ];
 
     // ANCHOR: compile
     pub fn compile_all() -> Result<(), String> {
         let out_dir = std::env::var("OUT_DIR").map_err(|e| e.to_string())?;
-        for name in NAMES {
-            let path = format!("src/gpu/shaders/{name}.comp");
+        for (name, file, defines) in SHADERS {
+            let path = format!("src/gpu/shaders/{file}.comp");
             println!("cargo:rerun-if-changed={path}");
             let src = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-            // 1. GLSL text -> naga's intermediate representation (a typed syntax tree).
+            // 1. GLSL text -> naga's intermediate representation (a typed syntax tree). Each define
+            //    acts like a `#define NAME 1` line at the top of the file.
+            let mut opts = glsl::Options::from(naga::ShaderStage::Compute);
+            opts.defines.extend(defines.iter().map(|d| (d.to_string(), "1".to_string())));
             let mut module = glsl::Frontend::default()
-                .parse(&glsl::Options::from(naga::ShaderStage::Compute), &src)
+                .parse(&opts, &src)
                 .map_err(|e| e.emit_to_string_with_path(&src, &path))?;
             // 2. Fix barrier() (see workgroup_barriers below), then type-check.
             for ep in &mut module.entry_points {

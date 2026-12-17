@@ -1,0 +1,102 @@
+#version 450
+// Split-K ("flash-decoding") attention. attention.comp gave each query head ONE workgroup, which
+// walked every cached position alone. Here each (query token, head) is split S ways: workgroup s
+// takes a contiguous slice of the positions and writes its partial online-softmax state
+// (max m, sum l, unnormalised acc). attn_merge.comp combines the S partials afterwards.
+// The grid is (S * n_heads, n_tokens): decode uses n_tokens = 1, batched prefill the whole chunk,
+// and token t attends over positions 0..p0+t (the causal mask is that loop bound).
+
+// ANCHOR: split_decl
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Meta { uint p0; uint n_tok; };
+layout(std430, set = 0, binding = 1) readonly buffer Q { float q[]; };       // [n][n_heads][head_dim]
+#ifdef KV_F16
+layout(std430, set = 0, binding = 2) readonly buffer KC { uint kc[]; };      // [ctx][kv_dim/2] half2
+layout(std430, set = 0, binding = 3) readonly buffer VC { uint vc[]; };
+#define PAIR(x) unpackHalf2x16(x)
+#else
+layout(std430, set = 0, binding = 2) readonly buffer KC { vec2 kc[]; };      // [ctx][kv_dim/2] vec2
+layout(std430, set = 0, binding = 3) readonly buffer VC { vec2 vc[]; };
+#define PAIR(x) (x)
+#endif
+layout(std430, set = 0, binding = 4) buffer ML { vec2 ml[]; };               // [n][n_heads][S] (m, l)
+layout(std430, set = 0, binding = 5) buffer ACC { float pacc[]; };           // [n][n_heads][S][head_dim]
+
+// kv_mul = query heads per KV head (GQA). head_dim: a multiple of 64, at most 256. S = splits.
+layout(push_constant) uniform Params { uint kv_mul; uint head_dim; uint kv_dim; float scale; uint S; } p;
+
+shared float qh[256];
+shared float s[64];
+// ANCHOR_END: split_decl
+
+// ANCHOR: split_main
+void main() {
+    uint split = gl_WorkGroupID.x % p.S;
+    uint h = gl_WorkGroupID.x / p.S;
+    uint n_heads = gl_NumWorkGroups.x / p.S;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= n_tok) { return; }                  // whole workgroup: barrier() below stays safe
+
+    uint n = p0 + t + 1u;                        // positions this token sees, itself included
+    uint len = (n + p.S - 1u) / p.S;             // this split's share...
+    uint begin = min(n, split * len);
+    uint end = min(n, begin + len);              // ...may be empty when n < S
+    uint kv_off = (h / p.kv_mul) * p.head_dim / 2u;   // in pairs
+    uint hp = p.head_dim / 2u;
+    uint row_pairs = p.kv_dim / 2u;
+
+    for (uint d = tid; d < p.head_dim; d += 64u) { qh[d] = q[(t * n_heads + h) * p.head_dim + d]; }
+    barrier();
+
+    // attention.comp's online softmax, over [begin, end) instead of [0, n).
+    float m = -1e30;
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+    for (uint t0 = begin; t0 < end; t0 += 64u) {
+        uint pos = t0 + tid;
+        float sc = -1e30;
+        if (pos < end) {
+            sc = 0.0;
+            uint row = pos * row_pairs + kv_off;
+            for (uint d = 0u; d < hp; d++) {
+                vec2 kk = PAIR(kc[row + d]);
+                sc += qh[2u * d] * kk.x + qh[2u * d + 1u] * kk.y;
+            }
+            sc *= p.scale;
+        }
+        s[tid] = sc;
+        barrier();
+
+        uint cnt = min(64u, end - t0);
+        float mt = m;
+        for (uint j = 0u; j < cnt; j++) { mt = max(mt, s[j]); }
+        float corr = exp(m - mt);
+        l *= corr;
+        acc *= corr;
+        for (uint j = 0u; j < cnt; j++) {
+            float e = exp(s[j] - mt);
+            l += e;
+            uint row = (t0 + j) * row_pairs + kv_off;
+            for (uint k = 0u; k < 4u; k++) {
+                uint d = tid + 64u * k;
+                if (d < p.head_dim) {
+                    vec2 vv = PAIR(vc[row + d / 2u]);
+                    acc[k] += e * ((d & 1u) == 0u ? vv.x : vv.y);
+                }
+            }
+        }
+        m = mt;
+        barrier();
+    }
+
+    // Unnormalised: the merge needs m and l to rescale, and divides once at the end.
+    uint slot = (t * n_heads + h) * p.S + split;
+    if (tid == 0u) { ml[slot] = vec2(m, l); }
+    for (uint k = 0u; k < 4u; k++) {
+        uint d = tid + 64u * k;
+        if (d < p.head_dim) { pacc[slot * p.head_dim + d] = acc[k]; }
+    }
+}
+// ANCHOR_END: split_main

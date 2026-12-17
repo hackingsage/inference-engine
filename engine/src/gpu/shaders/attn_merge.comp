@@ -1,0 +1,37 @@
+#version 450
+// ANCHOR: merge
+// Combine the S partial results of attention_split.comp for one (token, head). Each split saw a
+// different running max m_s, so rescale everything to the overall max M first (the same rule the
+// online softmax uses between tiles), then divide by the total weight once:
+//   out = sum_s exp(m_s - M) * acc_s  /  sum_s exp(m_s - M) * l_s
+// An empty split has l = 0, acc = 0 and m = -1e30: its factor exp(m - M) is 0, so it adds nothing.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Meta { uint p0; uint n_tok; };
+layout(std430, set = 0, binding = 1) readonly buffer ML { vec2 ml[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ACC { float pacc[]; };
+layout(std430, set = 0, binding = 3) buffer O { float o[]; };           // [n][n_heads][head_dim]
+
+layout(push_constant) uniform Params { uint head_dim; uint S; } p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint n_heads = gl_NumWorkGroups.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= n_tok) { return; }
+    uint first = (t * n_heads + h) * p.S;
+
+    float big = -1e30;
+    for (uint s = 0u; s < p.S; s++) { big = max(big, ml[first + s].x); }
+    float total = 0.0;
+    for (uint s = 0u; s < p.S; s++) { total += exp(ml[first + s].x - big) * ml[first + s].y; }
+    for (uint d = tid; d < p.head_dim; d += 64u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < p.S; s++) {
+            sum += exp(ml[first + s].x - big) * pacc[(first + s) * p.head_dim + d];
+        }
+        o[(t * n_heads + h) * p.head_dim + d] = sum / total;
+    }
+}
+// ANCHOR_END: merge
