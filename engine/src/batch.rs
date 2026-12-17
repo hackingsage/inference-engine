@@ -8,7 +8,7 @@
 
 use crate::kv::{BLOCK, PagedKv};
 use crate::model::{Model, rmsnorm_rows};
-use crate::ops::{self, dequant_row, matmul_batch, matmul_batch_fused, silu, softmax};
+use crate::ops::{self, dequant_row, matmul_batch, matmul_batch_fused, softmax};
 use crate::quant::QVec;
 
 // ANCHOR: item
@@ -92,7 +92,7 @@ impl<'a> Model<'a> {
             rmsnorm_rows(&mut xb, &x, &layer.ffn_norm, c.norm_eps, c.dim);
             xq.quantize(&xb);
             matmul_batch_fused(&mut [(&mut hb, &layer.w_gate), (&mut hb2, &layer.w_up)], &xb, &xq, n);
-            hb.iter_mut().zip(&hb2).for_each(|(g, u)| *g = silu(*g) * u);
+            ops::swiglu(&mut hb, &hb2);
             xq.quantize(&hb);
             matmul_batch(&mut xb, &layer.w_down, &hb, &xq, n);
             x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);

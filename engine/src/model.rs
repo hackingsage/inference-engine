@@ -9,7 +9,7 @@
 //! Read alongside Karpathy's llama2.c `forward()`; this is the same algorithm reading GGUF weights.
 
 use crate::gguf::{DType, Gguf, Result, Value};
-use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, silu, softmax};
+use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, softmax};
 use crate::quant::QVec;
 use rayon::prelude::*;
 
@@ -213,7 +213,7 @@ impl<'a> Model<'a> {
             rmsnorm(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
             s.xq.quantize(&s.xb);
             matmul_fused(&mut [(&mut s.hb, &layer.w_gate), (&mut s.hb2, &layer.w_up)], &s.xb, &s.xq);
-            s.hb.iter_mut().zip(&s.hb2).for_each(|(g, u)| *g = silu(*g) * u);
+            ops::swiglu(&mut s.hb, &s.hb2);
             s.xq.quantize(&s.hb);
             matmul(&mut s.xb, &layer.w_down, &s.hb, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d);
@@ -299,7 +299,7 @@ impl<'a> Model<'a> {
                 xq.quantize(&xb);
                 matmul_batch(&mut hb, &layer.w_gate, &xb, &xq, n);
                 matmul_batch(&mut hb2, &layer.w_up, &xb, &xq, n);
-                hb.iter_mut().zip(&hb2).for_each(|(g, u)| *g = silu(*g) * u);
+                ops::swiglu(&mut hb, &hb2);
                 xq.quantize(&hb);
                 matmul_batch(&mut xb, &layer.w_down, &hb, &xq, n);
                 x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);

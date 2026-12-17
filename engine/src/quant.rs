@@ -6,6 +6,7 @@
 //! Formats follow llama.cpp's ggml-quants.c exactly, because the bytes come from GGUF files.
 
 use crate::ops::f16_to_f32;
+use crate::threadpool::{self, SharedMut};
 
 /// Block size of Q8_0 / Q4_0, and of our quantized activations.
 pub const QK: usize = 32;
@@ -36,18 +37,17 @@ impl QVec {
         self.d.resize(nb, 0.0);
         self.sum.resize(nb, 0);
         self.qs.resize(x.len(), 0);
-        for (b, (xs, qs)) in x.chunks_exact(QK).zip(self.qs.chunks_exact_mut(QK)).enumerate() {
-            let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let d = amax / 127.0;
-            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
-            let mut s = 0;
-            for (q, &v) in qs.iter_mut().zip(xs) {
-                *q = (v * id).round() as i8;
-                s += *q as i32;
-            }
-            self.d[b] = d;
-            self.sum[b] = s;
+        // A batch's activations (n tokens x up to 8192) are split across threads: blocks are independent.
+        const CHUNK: usize = 64 * QK;
+        if x.len() < 4 * CHUNK {
+            return quantize_into(x, &mut self.d, &mut self.sum, &mut self.qs);
         }
+        let (d, sum, qs) = (SharedMut::new(&mut self.d), SharedMut::new(&mut self.sum), SharedMut::new(&mut self.qs));
+        threadpool::run(x.len().div_ceil(CHUNK), &|i| {
+            let (s, len) = (i * CHUNK, CHUNK.min(x.len() - i * CHUNK));
+            // Safe: chunk i of each array belongs to task i alone.
+            unsafe { quantize_into(&x[s..s + len], d.slice(s / QK, len / QK), sum.slice(s / QK, len / QK), qs.slice(s, len)) }
+        });
     }
 
     /// The blocks covering elements `start..start + len` (both multiples of 32).
@@ -57,6 +57,26 @@ impl QVec {
     }
 }
 // ANCHOR_END: qvec
+
+/// Quantize whole blocks of `x` (the scalar reference; AVX2 does the same arithmetic 8 lanes wide).
+fn quantize_into(x: &[f32], d: &mut [f32], sum: &mut [i32], qs: &mut [i8]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::has_avx2() {
+        return unsafe { crate::simd::quantize_avx2(x, d, sum, qs) };
+    }
+    for (b, (xs, qs)) in x.chunks_exact(QK).zip(qs.chunks_exact_mut(QK)).enumerate() {
+        let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let db = amax / 127.0;
+        let id = if db > 0.0 { 1.0 / db } else { 0.0 };
+        let mut s = 0;
+        for (q, &v) in qs.iter_mut().zip(xs) {
+            *q = (v * id).round() as i8;
+            s += *q as i32;
+        }
+        d[b] = db;
+        sum[b] = s;
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct QRef<'a> {
@@ -196,5 +216,86 @@ pub fn dequant_q6_k(blk: &[u8], out: &mut [f32]) {
     let d = f16_to_f32(le16(&blk[208..]));
     for (i, o) in out[..QK_K].iter_mut().enumerate() {
         *o = d * blk[192 + i / 16] as i8 as f32 * q[i] as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The AVX2 quantizer must be bit-identical to the scalar one (same IEEE ops, exact rounding).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_quantize_matches_scalar() {
+        if !crate::simd::has_avx2() {
+            return;
+        }
+        let mut s = 1u32;
+        let x: Vec<f32> = (0..64 * QK)
+            .map(|i| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 97 == 0 { 0.0 } else { (s >> 8) as f32 / (1 << 24) as f32 * 20.0 - 10.0 }
+            })
+            .collect();
+        let nb = x.len() / QK;
+        let (mut d, mut sum, mut qs) = (vec![0f32; nb], vec![0i32; nb], vec![0i8; x.len()]);
+        unsafe { crate::simd::quantize_avx2(&x, &mut d, &mut sum, &mut qs) };
+        for (b, xs) in x.chunks_exact(QK).enumerate() {
+            let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let db = amax / 127.0;
+            let id = if db > 0.0 { 1.0 / db } else { 0.0 };
+            let want: Vec<i8> = xs.iter().map(|&v| (v * id).round() as i8).collect();
+            assert_eq!(d[b].to_bits(), db.to_bits());
+            assert_eq!(&qs[b * QK..(b + 1) * QK], &want[..]);
+            assert_eq!(sum[b], want.iter().map(|&q| q as i32).sum::<i32>());
+        }
+        // A block of zeros must not divide by zero.
+        let z = [0f32; QK];
+        unsafe { crate::simd::quantize_avx2(&z, &mut d[..1], &mut sum[..1], &mut qs[..QK]) };
+        assert!(d[0] == 0.0 && sum[0] == 0 && qs[..QK].iter().all(|&q| q == 0));
+    }
+
+    /// Same-run timing of the scalar and AVX2 quantizers on one decode step's worth of activations
+    /// (SmolLM2-1.7B: per layer 3 x 2048 + 8192 floats). `cargo test --release -- --ignored --nocapture quantize_speed`
+    #[test]
+    #[ignore]
+    fn quantize_speed() {
+        let x: Vec<f32> = (0..14336).map(|i| ((i * 7919) % 1000) as f32 / 100.0 - 5.0).collect();
+        let nb = x.len() / QK;
+        let (mut d, mut sum, mut qs) = (vec![0f32; nb], vec![0i32; nb], vec![0i8; x.len()]);
+        let old = |x: &[f32], qs: &mut [i8], sum: &mut [i32]| {
+            for (b, (xs, qs)) in x.chunks_exact(QK).zip(qs.chunks_exact_mut(QK)).enumerate() {
+                let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let db = amax / 127.0;
+                let id = if db > 0.0 { 1.0 / db } else { 0.0 };
+                let mut s = 0;
+                for (q, &v) in qs.iter_mut().zip(xs) {
+                    *q = (v * id).round() as i8;
+                    s += *q as i32;
+                }
+                sum[b] = s;
+            }
+        };
+        let time = |f: &mut dyn FnMut()| {
+            let mut v: Vec<f64> = (0..21)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    for _ in 0..24 {
+                        f();
+                    }
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            v.sort_by(f64::total_cmp);
+            v[10]
+        };
+        for round in 0..2 {
+            let a = time(&mut || old(&x, &mut qs, &mut sum));
+            #[cfg(target_arch = "x86_64")]
+            let c = time(&mut || unsafe { crate::simd::quantize_avx2(&x, &mut d, &mut sum, &mut qs) });
+            #[cfg(not(target_arch = "x86_64"))]
+            let c = f64::NAN;
+            eprintln!("round {round}: per decode step (24 layers): scalar {a:.0} us | avx2 {c:.0} us");
+        }
     }
 }

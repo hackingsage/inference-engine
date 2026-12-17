@@ -196,7 +196,13 @@ pub struct Kernels {
     quant: Option<[QDot; 4]>,
     /// Batched variants (one row x n tokens) for [Q8_0, Q4_K, Q6_K]; matmul_batch uses them if present.
     batch: Option<[QDotN; 3]>,
+    /// Register-blocked tiles (several rows x several tokens) for [Q8_0, Q4_K, Q6_K]: the spin-pool
+    /// matmuls use them when `blocked()` is on (Kernel Engineering chapter).
+    tiled: Option<[QDotTile; 3]>,
 }
+
+/// `nrows` consecutive weight rows x n tokens -> `out` (nrows x n, row-major).
+pub type QDotTile = fn(&[u8], usize, &QVec, usize, &mut [f32]);
 
 /// One weight row against n tokens: `out[t]` = row . (token t's activations, at element t * cols).
 pub type QDotN = fn(&[u8], &QVec, usize, &mut [f32]);
@@ -210,6 +216,16 @@ impl Kernels {
             DType::Q4_K => Some(q[2]),
             DType::Q6_K => Some(q[3]),
             DType::F32 | DType::F16 | DType::BF16 => None,
+        }
+    }
+
+    fn tiled_for_dtype(&self, dtype: DType) -> Option<QDotTile> {
+        let b = self.tiled?;
+        match dtype {
+            DType::Q8_0 => Some(b[0]),
+            DType::Q4_K => Some(b[1]),
+            DType::Q6_K => Some(b[2]),
+            _ => None,
         }
     }
 
@@ -234,6 +250,12 @@ macro_rules! checked {
         }
         wrapper as QDot
     }};
+    (tile $f:path) => {{
+        fn wrapper(rows: &[u8], nrows: usize, x: &QVec, n: usize, out: &mut [f32]) {
+            unsafe { $f(rows, nrows, x, n, out) }
+        }
+        wrapper as QDotTile
+    }};
     (batch $f:path) => {{
         fn wrapper(row: &[u8], x: &QVec, cols: usize, out: &mut [f32]) {
             unsafe { $f(row, x, cols, out) }
@@ -252,13 +274,14 @@ pub fn kernels() -> &'static Kernels {
             let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
             let vnni = avx2 && is_x86_feature_detected!("avxvnni");
             match forced.as_str() {
-                "float" => return Kernels { name: "float", quant: None, batch: None },
-                "scalar" => return Kernels { name: "scalar", quant: Some(scalar), batch: None },
+                "float" => return Kernels { name: "float", quant: None, batch: None, tiled: None },
+                "scalar" => return Kernels { name: "scalar", quant: Some(scalar), batch: None, tiled: None },
                 "avx2" if avx2 => {
                     return Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                         batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_avx2_b), checked!(tile simd::q4_k_avx2_b), checked!(tile simd::q6_k_avx2_b)]),
                     };
                 }
                 "" | "vnni" if vnni => {
@@ -266,6 +289,7 @@ pub fn kernels() -> &'static Kernels {
                         name: "avx-vnni",
                         quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), checked!(simd::dot_q6_k_vnni)]),
                         batch: Some([checked!(batch simd::dot_q8_0_vnni_n), checked!(batch simd::dot_q4_k_vnni_n), checked!(batch simd::dot_q6_k_vnni_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_vnni_b), checked!(tile simd::q4_k_vnni_b), checked!(tile simd::q6_k_vnni_b)]),
                     };
                 }
                 "" if avx2 => {
@@ -273,6 +297,7 @@ pub fn kernels() -> &'static Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                         batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_avx2_b), checked!(tile simd::q4_k_avx2_b), checked!(tile simd::q6_k_avx2_b)]),
                     };
                 }
                 "" => {}
@@ -280,9 +305,9 @@ pub fn kernels() -> &'static Kernels {
             }
         }
         if forced == "float" {
-            return Kernels { name: "float", quant: None, batch: None };
+            return Kernels { name: "float", quant: None, batch: None, tiled: None };
         }
-        Kernels { name: "scalar", quant: Some(scalar), batch: None }
+        Kernels { name: "scalar", quant: Some(scalar), batch: None, tiled: None }
     })
 }
 // ANCHOR_END: kernels
@@ -492,7 +517,9 @@ fn matmul_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
 fn matmul_batch_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec, n: usize) {
     let _t = prof::time(prof::MATMUL);
     let k = kernels();
-    let per_task = (ROWS_PER_TASK / n).max(1);
+    let per_task = (ROWS_PER_TASK / n).max(2); // >= 2: a tile is 2 rows
+    // Tiles only for n >= 2: for one token the per-row kernels measured faster (book: Kernel Engineering).
+    let tiled = |w: &Weight| if blocked() && n > 1 { k.tiled_for_dtype(w.dtype) } else { None };
     let mut ts: Vec<Vec<f32>> = jobs.iter().map(|(_, w)| vec![0f32; w.rows * n]).collect();
     let mut first = 0;
     let parts: Vec<_> = ts
@@ -510,6 +537,9 @@ fn matmul_batch_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &Q
         let r0 = (t - f) * per_task;
         let rows = per_task.min(w.rows - r0);
         let outs = unsafe { buf.slice(r0 * n, rows * n) };
+        if let Some(tile) = tiled(w) {
+            return tile(&w.data[r0 * w.row_bytes..(r0 + rows) * w.row_bytes], rows, xq, n, outs);
+        }
         for (i, outs) in outs.chunks_mut(n).enumerate() {
             let row = w.row(r0 + i);
             if let Some(f) = dot_n {
@@ -563,6 +593,19 @@ pub fn softmax(x: &mut [f32]) {
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
+
+// ANCHOR: swiglu
+/// gate = silu(gate) * up, elementwise. One `exp` per element: 8192 per layer per token on the
+/// 1.7B model, ~200k per decode step, which is worth spreading across the pool when there are many.
+pub fn swiglu(gate: &mut [f32], up: &[f32]) {
+    let f = |g: &mut [f32], u: &[f32]| g.iter_mut().zip(u).for_each(|(g, u)| *g = silu(*g) * u);
+    const CHUNK: usize = 2048;
+    if gate.len() < 2 * CHUNK {
+        return f(gate, up);
+    }
+    threadpool::for_each_chunk(gate, CHUNK, |i, g| f(g, &up[i * CHUNK..]));
+}
+// ANCHOR_END: swiglu
 
 #[cfg(test)]
 mod tests {
