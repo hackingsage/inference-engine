@@ -1,0 +1,5 @@
+# BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile. Keep the context small:
+# above all, never send models (GBs) or a local target/ directory to the builder.
+**
+!engine/
+engine/target/

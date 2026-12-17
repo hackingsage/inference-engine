@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-config
+data:
+  MODEL_FILE: smollm2-360m-instruct-q8_0.gguf # a file on the models volume
+  MAX_SEQS: "8"        # engine --max-seqs, and the gateway's -slots (they must match)
+  KV_MB: "1024"        # KV cache pool per engine
+  MAX_QUEUE: "16"      # gateway: requests allowed to wait before 429
+  RATE_LIMIT: "0"      # gateway: requests/s per API key; 0 = off
+  # Leave empty to disable trace export. An OpenTelemetry Collector or Jaeger, OTLP over HTTP.
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""

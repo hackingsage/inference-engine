@@ -1,0 +1,13 @@
+# Model files live on a volume, never in the image: images stay small, and a model upgrade is a
+# file copy plus a rollout instead of a rebuild. Fill it once, e.g. with a Job or `kubectl cp`.
+# ReadOnlyMany lets every replica mount it; your storage class must support it (NFS, CephFS, EFS,
+# Filestore...). On a single-node cluster ReadWriteOnce works too.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: models
+spec:
+  accessModes: [ReadOnlyMany]
+  resources:
+    requests:
+      storage: 10Gi

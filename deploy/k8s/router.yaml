@@ -1,0 +1,53 @@
+# The public entry point: routes each conversation to the replica that holds its KV prefix.
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+spec:
+  selector: { app: router }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+spec:
+  replicas: 2 # stateless, and both copies compute the same hash: they agree on routing
+  selector:
+    matchLabels: { app: router }
+  template:
+    metadata:
+      labels: { app: router }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: router
+          image: inference-engine/router
+          args:
+            - -addr=0.0.0.0:8000
+            - -discover=inference-headless.$(POD_NAMESPACE).svc.cluster.local:8080
+            - -spill-at=$(MAX_SEQS)
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: MAX_SEQS
+              valueFrom: { configMapKeyRef: { name: inference-config, key: MAX_SEQS } }
+          ports:
+            - { name: http, containerPort: 8000 }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http } # ready once at least one replica is healthy
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /metrics, port: http }
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

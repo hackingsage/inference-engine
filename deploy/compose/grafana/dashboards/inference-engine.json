@@ -1,0 +1,304 @@
+{
+  "uid": "inference-engine",
+  "title": "Inference Engine",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "tags": [
+    "inference"
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Time to first token (gateway)",
+      "description": "Arrival at the gateway to first streamed text, including queue wait.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(ie_time_to_first_token_seconds_bucket[1m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ie_time_to_first_token_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ie_time_to_first_token_seconds_bucket[1m])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Inter-token latency (engine)",
+      "description": "Mean token gap per request, and the time of one batched forward pass.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(engine_inter_token_seconds_bucket[1m])))",
+          "legendFormat": "ITL p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_inter_token_seconds_bucket[1m])))",
+          "legendFormat": "ITL p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(engine_step_seconds_bucket[1m])))",
+          "legendFormat": "step p95",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Throughput",
+      "description": "Tokens per second generated, and all tokens through the forward pass.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "rate(ie_completion_tokens_total[1m])",
+          "legendFormat": "generated tok/s (gateway)",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(engine_step_tokens_total[1m])",
+          "legendFormat": "processed tok/s incl. prefill (engine)",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(ie_requests_total[1m])",
+          "legendFormat": "requests/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Queue depth",
+      "description": "Requests waiting for a gateway slot, waiting for admission, and in the batch.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "ie_queue_waiting",
+          "legendFormat": "gateway waiting",
+          "refId": "A"
+        },
+        {
+          "expr": "engine_waiting_sequences",
+          "legendFormat": "engine waiting",
+          "refId": "B"
+        },
+        {
+          "expr": "engine_running_sequences",
+          "legendFormat": "engine running",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "KV cache",
+      "description": "Share of KV blocks held by running sequences, and share of prompt tokens served from the prefix cache.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "engine_kv_blocks_used / engine_kv_blocks_total",
+          "legendFormat": "blocks used",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(engine_cached_prompt_tokens_total[5m]) / rate(engine_prompt_tokens_total[5m])",
+          "legendFormat": "prefix-cache hit rate",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Errors and rejections",
+      "description": "429 = queue full or rate limit; 401 = bad API key; 502 = engine failed.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (code) (rate(ie_http_responses_total{code=~\"4..|5..\"}[1m]))",
+          "legendFormat": "HTTP {{code}}",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(ie_rejected_total[1m])",
+          "legendFormat": "queue full",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(ie_rate_limited_total[1m])",
+          "legendFormat": "rate limited",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(ie_failures_total[1m])",
+          "legendFormat": "engine failures",
+          "refId": "D"
+        }
+      ]
+    }
+  ]
+}
