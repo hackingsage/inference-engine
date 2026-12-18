@@ -4,6 +4,7 @@
 //!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
 //!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
+//!   engine logits   --model m.gguf --prompt "..." [--top 10]   most likely next tokens: id, log-probability
 //!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090]
@@ -85,7 +86,7 @@ fn run() -> Result<()> {
     if args.cmd == "help" || args.cmd == "--help" {
         println!(
             "{}",
-            include_str!("main.rs").lines().take(12).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
+            include_str!("main.rs").lines().take(13).map(|l| l.trim_start_matches("//!")).collect::<Vec<_>>().join("\n")
         );
         return Ok(());
     }
@@ -210,6 +211,20 @@ fn run() -> Result<()> {
                 stats.decode_tok_per_s(),
                 stats.finish_reason
             );
+            Ok(())
+        }
+        "logits" => {
+            let ids = tok.encode(args.req("prompt")?);
+            if ids.is_empty() || ids.len() > state.ctx {
+                return Err(format!("prompt is {} tokens; must be 1..={}", ids.len(), state.ctx).into());
+            }
+            let p = model.forward_prefill(&mut state, &ids, 0);
+            ops::softmax(p);
+            let mut top: Vec<usize> = (0..p.len()).collect();
+            top.sort_unstable_by(|&a, &b| p[b].total_cmp(&p[a]));
+            for &id in top.iter().take(args.num("top", 10)?) {
+                println!("{id} {:.6} {:?}", p[id].ln(), tok.token_text(id as u32));
+            }
             Ok(())
         }
         "bench" => bench::run(

@@ -166,14 +166,16 @@ For the tokenizer and the quantization formats there *is* a correct answer, and 
 already implemented it carefully. So instead of hand-writing expected token IDs, we diff against the
 reference:
 
-- `engine/tests/check_tokenizer.py` runs 11 tricky strings (emoji, CRLF, contractions, code, a URL,
+- `engine/tests/check_tokenizer.py` runs 15 tricky strings (emoji, CRLF, contractions, code, a URL,
   chat markers) through our `engine tokenize` and through Hugging Face `tokenizers`, and compares the
   IDs.
 - `engine/tests/check_quants.py` dequantizes rows of every tensor type in a GGUF file with our
   `engine tensor` and with llama.cpp's own `gguf` Python package, element by element.
+- `engine/tests/check_llamacpp.py` compares token ids and next-token probabilities with a running
+  llama.cpp server. [What it found](../advanced/vs-llamacpp.md).
 
 The docstring of `check_tokenizer.py` puts it best: a reference "finds the bugs you didn't think to
-test for." You wrote eleven cases; Hugging Face's implementation encodes years of bug reports.
+test for." You wrote fifteen cases; Hugging Face's implementation encodes years of bug reports.
 
 **Catches:** spec misreadings, the bugs you'd never think to write a test for. **Costs:** a model
 file and pip packages (`tokenizers`, `gguf`, `numpy`), so these are scripts you run by hand, not part

@@ -6,7 +6,7 @@
 [![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
 
 > **📖 The book: [hackingsage.github.io/inference-engine](https://hackingsage.github.io/inference-engine/)**
-> 35 chapters that teach every line of this repo, from the first byte of a model file to a GPU forward pass.
+> 43 chapters that teach every line of this repo, from the first byte of a model file to a GPU forward pass.
 
 An LLM serving stack built from scratch, in three languages, each doing what it's best at:
 
@@ -32,17 +32,18 @@ mdbook serve book --open
 | | |
 |---|---|
 | Machine | Intel Core Ultra 9 185H (6P + 8E + 2LP cores, 22 threads), 32 GB RAM, Intel Arc iGPU, Windows 11 |
-| Models | SmolLM2-360M-Instruct Q8_0 (386 MB), SmolLM2-1.7B-Instruct Q4_K_M (1.06 GB) |
+| Models | SmolLM2 (360M, 1.7B), Qwen2.5 (1.5B, 3B) and Llama 3.2 (3B), as GGUF files |
 | Kernels | int8 activations; AVX2 and AVX-VNNI kernels for Q8_0, Q4_0, Q4_K, Q6_K (runtime-detected) |
-| 360M decode / prefill | ~76 tok/s / ~181 tok/s at 16 threads (Part I baseline: ~25 / ~23) |
-| 1.7B decode / prefill | ~34 tok/s (49% of the 70 tok/s memory roofline) / ~72 tok/s |
-| Correctness | tokenizer matches HF 11/11; Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
+| 360M generate / read prompt | ~123 / ~364 tok/s on the CPU, ~91 / ~994 tok/s on the GPU (Part I baseline: ~25 / ~23) |
+| 1.7B generate / read prompt | ~44 / ~101 tok/s on the CPU, ~36 / ~233 tok/s on the GPU |
+| vs llama.cpp, same laptop and files | generating: tied on the 360M, ~15% slower on larger models at its best CPU settings; reading prompts: 1.5-3.4x slower. [Full comparison and why](https://hackingsage.github.io/inference-engine/advanced/vs-llamacpp.html) |
+| Correctness | token ids match Hugging Face 15/15 and llama.cpp 12/12; next-token probabilities within 0.01 of llama.cpp's on average (4 models); Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
 | Serving | Continuous batching over a paged KV cache with prefix sharing (`engine serve --max-seqs 8`); at 8 clients, median time to first token 11.5 s -> 3.0 s vs one-at-a-time |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming, native tool calls), `/v1/models`, `/healthz`, `/metrics` with latency histograms |
 | More models | SmolLM2, **Qwen2.5** (1.5B/3B) and **Llama 3.2** (3B): tokenizers match Hugging Face 15/15 on each family; agent evals 29/60 (SmolLM2-1.7B) -> 50/60 (Qwen2.5-3B) -> 52/60 (Llama-3.2-3B) |
 | Speculative decoding | `--draft` / `--spec-k`: output identical to greedy (tested); on this CPU it's *slower* (18.9 vs 21.5 tok/s), because verifying k tokens costs ~k steps here; see the book for where it wins |
 | Constrained decoding | `--json true` / `response_format: json_object`: a JSON pushdown automaton masks invalid tokens (~1 ms/step); malformed agent replies on 1.7B: 17 -> 0 |
-| GPU (Vulkan, `--features vulkan`) | whole decode forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; ties the idle CPU on 1.7B (~34 tok/s) |
+| GPU (Vulkan, `--features vulkan`) | whole forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; reads prompts 2-3x faster than the CPU |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
 ## About
@@ -108,12 +109,13 @@ cd server; go test -race ./...                        # gateway against a fake e
 python -m unittest discover -s agent/tests -t .       # tools sandbox, loop, tracing, evals, MCP (fake LLM)
 python engine/tests/check_tokenizer.py models/smollm2-360m-instruct-q8_0.gguf models/tokenizer.json   # diff vs Hugging Face
 python engine/tests/check_quants.py models/smollm2-1.7b-instruct-q4_k_m.gguf   # dequant vs llama.cpp's gguf-py
+python engine/tests/check_llamacpp.py path\to\llama-server.exe models/smollm2-360m-instruct-q8_0.gguf   # token ids + probabilities vs llama.cpp
 ```
 
 ## CI
 
 
-`.github/workflows/ci.yml` runs the commands above (minus the two model-dependent scripts) on every push: Rust on Ubuntu and
+`.github/workflows/ci.yml` runs the commands above (minus the three model-dependent scripts) on every push: Rust on Ubuntu and
 Windows (plus `--features vulkan`), Go with `-race`, Python 3.11 and 3.13, and the book (`python book/check_links.py`,
 `mdbook build book`). There are no models on CI runners, so tests that need one print `skipping` and pass.
 `.github/workflows/pages.yml` publishes the book to GitHub Pages on every push to `main`. See the book's "CI and Publishing".
