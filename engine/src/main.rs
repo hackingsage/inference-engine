@@ -9,7 +9,7 @@
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
-//! Common options: --json true (constrain output to one JSON object)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
+//! Common options: --json true (constrain output to one JSON object)  --draft small.gguf --spec-k 4 (speculative)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
 mod batch;
 mod bench;
@@ -26,6 +26,7 @@ mod scheduler;
 mod server;
 #[cfg(target_arch = "x86_64")]
 mod simd;
+mod spec;
 mod telemetry;
 mod threadpool;
 mod tokenizer;
@@ -170,10 +171,37 @@ fn run() -> Result<()> {
                 seed: args.num("seed", 42)?,
                 json: args.get("json") == Some("true"),
             };
-            let stats = generate::generate(&model, &tok, &mut state, args.req("prompt")?, &params, |t| {
+            let print = |t: &str| {
                 print!("{t}");
                 std::io::stdout().flush().is_ok()
-            })?;
+            };
+            let stats = match args.get("draft") {
+                // Speculative decoding: a small draft model proposes, this model verifies (spec.rs).
+                Some(path) => {
+                    let dg = Gguf::open(Path::new(path))?;
+                    let draft = Model::load(&dg)?;
+                    let dtok = Tokenizer::from_gguf(&dg)?;
+                    // A draft with a different vocabulary would propose meaningless token ids.
+                    if dtok.vocab_len() != tok.vocab_len()
+                        || (0..tok.vocab_len() as u32).step_by(997).any(|i| dtok.token_text(i) != tok.token_text(i))
+                    {
+                        return Err("the draft model must use the same tokenizer as the target".into());
+                    }
+                    let k = args.num("spec-k", 4)?;
+                    let (stats, spec) =
+                        spec::generate_speculative(&model, &draft, &tok, args.req("prompt")?, &params, k, print)?;
+                    eprintln!(
+                        "\n[speculative k={k}: {} rounds, accepted {}/{} proposals ({:.0}%), {:.2} tokens per target pass]",
+                        spec.rounds,
+                        spec.accepted,
+                        spec.proposed,
+                        100.0 * spec.accepted as f64 / spec.proposed.max(1) as f64,
+                        stats.completion_tokens as f64 / spec.rounds.max(1) as f64
+                    );
+                    stats
+                }
+                None => generate::generate(&model, &tok, &mut state, args.req("prompt")?, &params, print)?,
+            };
             eprintln!(
                 "\n[prompt {} tokens in {:.0} ms | {} tokens at {:.2} tok/s | {}]",
                 stats.prompt_tokens,
