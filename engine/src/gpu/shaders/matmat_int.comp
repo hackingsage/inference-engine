@@ -1,0 +1,193 @@
+#version 450
+// matmat.comp with integer arithmetic: the same Y = X @ W^T and the same 128 x 64 tiles, but the
+// weights stay int8 and X arrives as int8 from quantize.comp. `idot4` multiplies four pairs of bytes
+// and adds them up in one instruction; floats appear once per block, to apply the scales.
+
+// ANCHOR: mi_decl
+layout(local_size_x = 256) in;
+
+#if defined(Q4_K)
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(std430, set = 0, binding = 2) readonly buffer XS { vec2 xsc[]; };
+layout(std430, set = 0, binding = 3) buffer Y { float y[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Meta { uint p0; uint n_tok; };
+#else
+layout(std430, set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer D { uint ds[]; };
+layout(std430, set = 0, binding = 2) readonly buffer XQ { uint xq[]; };
+layout(std430, set = 0, binding = 3) readonly buffer XS { vec2 xsc[]; };
+layout(std430, set = 0, binding = 4) buffer Y { float y[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Meta { uint p0; uint n_tok; };
+#endif
+
+layout(push_constant) uniform Params { uint rows; uint cols; } p;
+
+// Q6_K has a scale per 16 weights, the others per 32: that's how many integers may be summed
+// before a float multiply. GROUPS = scale groups per block of 32.
+#if defined(Q6_K)
+#define GROUPS 2u
+#else
+#define GROUPS 1u
+#endif
+
+// One block of 32 columns for the whole tile; each uint holds four int8 values.
+shared uvec4 ws[8 * 32];      // ws[kq * 32 + r / 4][r % 4]: weights 4kq..4kq+3 of row r
+shared uvec4 xs[8 * 16];      // xs[kq * 16 + t / 4][t % 4]: the same four columns of token t
+shared vec4 wd[2 * 32];       // weight scales, [group * 32 + r / 4][r % 4]
+shared vec4 wm[32];           // Q4_K's minimums
+shared vec4 xd[16];           // activation scales
+shared vec4 xm[16];           // scale * sum of the block's activations, for the minimums
+
+// Sum of four int8 products. This body is a placeholder: GLSL in naga has no such built-in, so
+// build.rs replaces it with the hardware instruction (SPIR-V's OpSDot).
+int idot4(uint a, uint b) { return 0; }
+// ANCHOR_END: mi_decl
+
+// ANCHOR: mi_load
+// word4: weights k..k+3 of row r as four int8s. scale: (scale, minimum) of the group starting at k.
+// The index arithmetic is matmat.comp's `load4`, minus the conversion to float.
+#if defined(Q8_0)
+uint word4(uint r, uint k) { return w[(r * p.cols + k) / 4u]; }
+vec2 scale(uint r, uint k) {
+    uint b = (r * p.cols + k) / 32u;
+    vec2 dd = unpackHalf2x16(ds[b / 2u]);
+    return vec2((b % 2u == 0u) ? dd.x : dd.y, 0.0);
+}
+#elif defined(Q4_K)
+uint word4(uint r, uint k) {
+    uint o = k % 256u;
+    uint base = (r * (p.cols / 256u) + k / 256u) * 36u;
+    return (w[base + 4u + 8u * (o / 64u) + (o % 32u) / 4u] >> (4u * ((o / 32u) % 2u))) & 0x0f0f0f0fu;
+}
+uint sbyte(uint base, uint k) { return (w[base + 1u + k / 4u] >> (8u * (k % 4u))) & 0xffu; }
+vec2 scale(uint r, uint k) {
+    uint base = (r * (p.cols / 256u) + k / 256u) * 36u;
+    uint j = (k % 256u) / 32u;
+    vec2 sm;
+    if (j < 4u) {
+        sm = vec2(sbyte(base, j) & 63u, sbyte(base, j + 4u) & 63u);
+    } else {
+        sm = vec2((sbyte(base, j + 4u) & 0x0fu) | ((sbyte(base, j - 4u) >> 6) << 4),
+                  (sbyte(base, j + 4u) >> 4) | ((sbyte(base, j) >> 6) << 4));
+    }
+    return unpackHalf2x16(w[base]) * sm;
+}
+#elif defined(Q6_K)
+uint word4(uint r, uint k) {
+    uint o = k % 256u;
+    uint n = o / 128u;
+    uint kk = (o % 128u) / 32u;
+    uint l = o % 32u;
+    uint base = (r * (p.cols / 256u) + k / 256u) * 52u;
+    uint lo = w[base + 16u * n + 8u * (kk % 2u) + l / 4u] >> (4u * (kk / 2u));
+    uint hi = w[base + 32u + 8u * n + l / 4u] >> (2u * kk);
+    // q - 32 in each byte at once: flip bit 5, then copy it into the two bits above (sign extension).
+    uint q = ((lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4)) ^ 0x20202020u;
+    return q | ((q & 0x20202020u) * 6u);
+}
+vec2 scale(uint r, uint k) {
+    uint o = k % 256u;
+    uint b = r * (p.cols / 256u) + k / 256u;
+    uint j = 8u * (o / 128u) + (o % 32u) / 16u + 2u * ((o % 128u) / 32u);
+    uint sw = w[b * 52u + 48u + j / 4u];
+    vec2 dd = unpackHalf2x16(ds[b / 2u]);
+    return vec2(((b % 2u == 0u) ? dd.x : dd.y) * float(int(sw << (24u - 8u * (j % 4u))) >> 24), 0.0);
+}
+#endif
+// ANCHOR_END: mi_load
+
+// ANCHOR: mi_main
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 128u;
+    uint t0 = gl_WorkGroupID.y * 64u;
+    if (t0 >= n_tok) { return; }
+    uint lr = tid % 16u;                          // rows r0 + 4lr .. +3 and the same + 64,
+    uint lt = tid / 16u;                          // tokens t0 + 4lt .. +3
+    uint xcols = p.cols / 32u;                    // blocks per token
+    uint groups = (t0 + 4u * lt < n_tok) ? GROUPS : 0u;
+
+    vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));  // acc[token][row]
+    vec4 acc2[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));  // rows + 64
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        // 1. Stage one block: 128 rows x 8 words, 64 tokens x 8 words, and their scales.
+        for (uint e = 0u; e < 4u; e++) {
+            uint u = tid + 256u * e;
+            uint i = u / 8u;
+            uint kq = u % 8u;
+            uint r = r0 + i;
+            ws[kq * 32u + i / 4u][i % 4u] = (r < p.rows) ? word4(r, k0 + 4u * kq) : 0u;
+        }
+        for (uint e = 0u; e < 2u; e++) {
+            uint u = tid + 256u * e;
+            uint i = u / 8u;
+            uint kq = u % 8u;
+            uint t = t0 + i;
+            xs[kq * 16u + i / 4u][i % 4u] = (t < n_tok) ? xq[(t * p.cols + k0) / 4u + kq] : 0u;
+        }
+        if (tid < 128u * GROUPS) {
+            uint i = tid % 128u;
+            uint g = tid / 128u;
+            uint r = r0 + i;
+            vec2 s = (r < p.rows) ? scale(r, k0 + 16u * g) : vec2(0.0);
+            wd[g * 32u + i / 4u][i % 4u] = s.x;
+            if (g == 0u) { wm[i / 4u][i % 4u] = s.y; }
+        }
+        if (tid < 64u) {
+            uint t = t0 + tid;
+            vec2 s = (t < n_tok) ? xsc[t * xcols + k0 / 32u] : vec2(0.0);
+            xd[tid / 4u][tid % 4u] = s.x;
+            xm[tid / 4u][tid % 4u] = s.y;
+        }
+        barrier();
+        // 2. 8 rows x 4 tokens x 32 columns = 1024 multiply-adds in 256 integer dot products.
+        //    `groups` is 0 for invocations past the last token: they only help with the staging.
+        for (uint g = 0u; g < groups; g++) {
+            ivec4 s[4] = ivec4[4](ivec4(0), ivec4(0), ivec4(0), ivec4(0));
+            ivec4 s2[4] = ivec4[4](ivec4(0), ivec4(0), ivec4(0), ivec4(0));
+            for (uint kq = g * 8u / GROUPS; kq < (g + 1u) * 8u / GROUPS; kq++) {
+                uvec4 a = ws[kq * 32u + lr];
+                uvec4 a2 = ws[kq * 32u + lr + 16u];
+                uvec4 b = xs[kq * 16u + lt];
+                s[0] += ivec4(idot4(a.x, b.x), idot4(a.y, b.x), idot4(a.z, b.x), idot4(a.w, b.x));
+                s[1] += ivec4(idot4(a.x, b.y), idot4(a.y, b.y), idot4(a.z, b.y), idot4(a.w, b.y));
+                s[2] += ivec4(idot4(a.x, b.z), idot4(a.y, b.z), idot4(a.z, b.z), idot4(a.w, b.z));
+                s[3] += ivec4(idot4(a.x, b.w), idot4(a.y, b.w), idot4(a.z, b.w), idot4(a.w, b.w));
+                s2[0] += ivec4(idot4(a2.x, b.x), idot4(a2.y, b.x), idot4(a2.z, b.x), idot4(a2.w, b.x));
+                s2[1] += ivec4(idot4(a2.x, b.y), idot4(a2.y, b.y), idot4(a2.z, b.y), idot4(a2.w, b.y));
+                s2[2] += ivec4(idot4(a2.x, b.z), idot4(a2.y, b.z), idot4(a2.z, b.z), idot4(a2.w, b.z));
+                s2[3] += ivec4(idot4(a2.x, b.w), idot4(a2.y, b.w), idot4(a2.z, b.w), idot4(a2.w, b.w));
+            }
+            // 3. Back to floats: integer sum x weight scale x activation scale.
+            vec4 d = wd[g * 32u + lr];
+            vec4 d2 = wd[g * 32u + lr + 16u];
+            vec4 dx = xd[lt];
+            for (uint j = 0u; j < 4u; j++) {
+                acc[j] += vec4(s[j]) * d * dx[j];
+                acc2[j] += vec4(s2[j]) * d2 * dx[j];
+            }
+        }
+#if defined(Q4_K)
+        // A Q4_K weight is scale * q - minimum, so each block also owes minimum * sum(x).
+        vec4 m = wm[lr];
+        vec4 m2 = wm[lr + 16u];
+        vec4 sx = xm[lt];
+        for (uint j = 0u; j < 4u; j++) {
+            acc[j] -= m * sx[j];
+            acc2[j] -= m2 * sx[j];
+        }
+#endif
+        barrier();
+    }
+
+    for (uint j = 0u; j < 4u; j++) {
+        uint t = t0 + 4u * lt + j;
+        for (uint i = 0u; i < 4u; i++) {
+            uint r = r0 + 4u * lr + i;
+            if (t < n_tok && r < p.rows) { y[t * p.rows + r] = acc[j][i]; }
+            if (t < n_tok && r + 64u < p.rows) { y[t * p.rows + r + 64u] = acc2[j][i]; }
+        }
+    }
+}
+// ANCHOR_END: mi_main

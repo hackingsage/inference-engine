@@ -1,0 +1,31 @@
+#version 450
+// X [n_tok][cols] f32 -> int8, four to a uint, with one scale per block of 32 values: the GPU twin
+// of the CPU's QVec. matmat_int.comp multiplies these instead of floats. One invocation per block.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, set = 0, binding = 1) buffer Q { uint q[]; };
+layout(std430, set = 0, binding = 2) buffer S { vec2 s[]; };  // per block: scale, scale * sum(q)
+layout(std430, set = 0, binding = 3) readonly buffer Meta { uint p0; uint n_tok; };
+
+layout(push_constant) uniform Params { uint cols; } p;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= n_tok * (p.cols / 32u)) { return; }
+    float top = 0.0;
+    for (uint i = 0u; i < 8u; i++) {
+        vec4 a = abs(x[b * 8u + i]);
+        top = max(top, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float d = top / 127.0;
+    float inv = (top > 0.0) ? 127.0 / top : 0.0;
+    int sum = 0;
+    for (uint i = 0u; i < 8u; i++) {
+        ivec4 v = ivec4(round(x[b * 8u + i] * inv));
+        sum += v.x + v.y + v.z + v.w;
+        uvec4 u = uvec4(v) & uvec4(255u);
+        q[b * 8u + i] = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+    }
+    s[b] = vec2(d, d * float(sum));
+}

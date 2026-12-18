@@ -47,6 +47,8 @@ our paths. The close match with llama.cpp on the other models is what makes such
 
 ## Second: how fast?
 
+These numbers are from *before* the GPU fix at the end of this chapter.
+
 The rules that keep this fair:
 
 - **Same work:** a 201-token prompt, then 64 generated tokens.
@@ -101,8 +103,20 @@ everything to floats first. Reading a prompt on the 1.7B:
 | llama.cpp, integer dot product off | 240-251 |
 | Ours | 233 |
 
-One instruction accounts for nearly the whole gap. It's the [same lesson as on the CPU](../perf/simd.md),
-where moving from floats to int8 was our biggest win. We never carried it over to the shaders.
+That one instruction looks like nearly the whole gap. It's the [same lesson as on the CPU](../perf/simd.md),
+where moving from floats to int8 was our biggest win. We had never carried it over to the shaders.
+
+So we did: see [Integers on the GPU](gpu-batched.md#integers-on-the-gpu). Prompt reading on our GPU, before and after:
+
+| tok/s | Before | After | llama.cpp |
+|---|---|---|---|
+| SmolLM2-360M | 991 | **1453** | 1445 |
+| SmolLM2-1.7B | 223 | **411** | 622 |
+| Llama-3.2-3B | 131 | **248** | 382 |
+
+The small model now ties. On the larger two llama.cpp is still about 1.5 times faster, so the instruction wasn't
+the *whole* story: we don't know yet what the rest is. (The llama.cpp column is from the earlier session. Our
+"before" numbers came out within 5% of that session's, so the comparison is fair, but not exact.)
 
 **On the CPU, we only found part of it.** Without repacking, llama.cpp still reads the 1.7B's prompt about 2.4
 times faster than we do (208 against 86 tok/s). Our best *untested* suspect is the finer scale that makes us
@@ -110,8 +124,6 @@ more accurate: with one scale per 32 values we convert to float eight times as o
 
 ## What could be different
 
-- Integer dot products in our prompt shader: the biggest known improvement left, with a measured target of
-  about 600 tok/s on the 1.7B.
 - One activation scale per 256 values on the CPU: probably faster, less accurate. Now you can measure both.
 - This is one laptop and one build. On an NVIDIA card or a server CPU, expect different gaps.
 

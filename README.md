@@ -34,16 +34,16 @@ mdbook serve book --open
 | Machine | Intel Core Ultra 9 185H (6P + 8E + 2LP cores, 22 threads), 32 GB RAM, Intel Arc iGPU, Windows 11 |
 | Models | SmolLM2 (360M, 1.7B), Qwen2.5 (1.5B, 3B) and Llama 3.2 (3B), as GGUF files |
 | Kernels | int8 activations; AVX2 and AVX-VNNI kernels for Q8_0, Q4_0, Q4_K, Q6_K (runtime-detected) |
-| 360M generate / read prompt | ~123 / ~364 tok/s on the CPU, ~91 / ~994 tok/s on the GPU (Part I baseline: ~25 / ~23) |
-| 1.7B generate / read prompt | ~44 / ~101 tok/s on the CPU, ~36 / ~233 tok/s on the GPU |
-| vs llama.cpp, same laptop and files | generating: tied on the 360M, ~15% slower on larger models at its best CPU settings; reading prompts: 1.5-3.4x slower. [Full comparison and why](https://hackingsage.github.io/inference-engine/advanced/vs-llamacpp.html) |
+| 360M generate / read prompt | ~123 / ~364 tok/s on the CPU, ~91 / ~1453 tok/s on the GPU (Part I baseline: ~25 / ~23) |
+| 1.7B generate / read prompt | ~44 / ~101 tok/s on the CPU, ~36 / ~411 tok/s on the GPU |
+| vs llama.cpp, same laptop and files | generating: tied on the 360M, ~15% slower on larger models at its best CPU settings; reading prompts: 1.8-3.4x slower on the CPU; on the GPU tied on the 360M, ~1.5x slower on larger models. [Full comparison and why](https://hackingsage.github.io/inference-engine/advanced/vs-llamacpp.html) |
 | Correctness | token ids match Hugging Face 15/15 and llama.cpp 12/12; next-token probabilities within 0.01 of llama.cpp's on average (4 models); Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
 | Serving | Continuous batching over a paged KV cache with prefix sharing (`engine serve --max-seqs 8`); at 8 clients, median time to first token 11.5 s -> 3.0 s vs one-at-a-time |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming, native tool calls), `/v1/models`, `/healthz`, `/metrics` with latency histograms |
 | More models | SmolLM2, **Qwen2.5** (1.5B/3B) and **Llama 3.2** (3B): tokenizers match Hugging Face 15/15 on each family; agent evals 29/60 (SmolLM2-1.7B) -> 50/60 (Qwen2.5-3B) -> 52/60 (Llama-3.2-3B) |
 | Speculative decoding | `--draft` / `--spec-k`: output identical to greedy (tested); on this CPU it's *slower* (18.9 vs 21.5 tok/s), because verifying k tokens costs ~k steps here; see the book for where it wins |
 | Constrained decoding | `--json true` / `response_format: json_object`: a JSON pushdown automaton masks invalid tokens (~1 ms/step); malformed agent replies on 1.7B: 17 -> 0 |
-| GPU (Vulkan, `--features vulkan`) | whole forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; reads prompts 2-3x faster than the CPU |
+| GPU (Vulkan, `--features vulkan`) | whole forward pass on the Intel Arc iGPU (`engine gpu-generate`), generation logits within ~5e-6 of an exact f32 CPU reference; reads prompts ~4x faster than the CPU using int8 and the integer dot product instruction |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
 ## About

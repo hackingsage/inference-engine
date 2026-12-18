@@ -307,7 +307,7 @@ one full chunk.
 
 The last chapter's lesson was that this laptop won't hold still: it throttles when hot, and other
 programs take CPU time and memory bandwidth. So the benchmark does everything **in one process,
-back to back**: the CPU, then three GPU configurations, then the CPU again, to see whether the
+back to back**: the CPU, then the GPU configurations (the int8 one comes later in this chapter), then the CPU again, to see whether the
 machine changed under us.
 
 ```rust,ignore
@@ -398,15 +398,74 @@ Where it doesn't:
   It's below the noise in these runs (9.6-9.9 ms vs 9.8 on the 360M model).
 - **The mat-mat uses a fraction of the chip.** 277 tok/s × roughly 3.2 GFLOP per token (two per
   non-embedding weight) is about 0.9 TFLOPS on the 1.7B model; the 360M, about 0.7. Plain f32
-  multiply-adds through shared memory is the simplest possible design; the fast paths (integer dot
-  products, subgroup operations, cooperative matrices) are Vulkan extensions that naga's GLSL front
-  end doesn't expose. That, and tiles tuned for one GPU, is where llama.cpp's Vulkan backend goes
-  further.
+  multiply-adds through shared memory is the simplest possible design. The next section fixes part of this
+  with integer dot products; subgroup operations, cooperative matrices and tiles tuned for one GPU are
+  where llama.cpp's Vulkan backend goes further.
 - **f16 prefill was not faster** (1052 vs 1071, 253 vs 277 tok/s). Prefill is dominated by the
   mat-mats, which don't touch the cache, so the packing work is cost without benefit there; the
   difference is within the run-to-run noise we saw for prefill.
 - **No batched decode.** Several sequences per decode submit would turn the mat-vecs into small
   mat-mats, the GPU version of Part III's continuous batching. It's exercise 5.
+
+## Integers on the GPU
+
+The shader above converts every weight to a float before multiplying. [Measuring against
+llama.cpp](vs-llamacpp.md) showed what that costs: with its integer dot product instruction switched off,
+llama.cpp fell to our speed. So here's the fix, and it's Part II's lesson again: **round the activations to int8
+and multiply integers**.
+
+The instruction takes two 32-bit words, treats each as four int8 values, multiplies the pairs and adds them
+up. Two new shaders use it:
+
+1. `quantize.comp` turns the activations into int8, with one scale per block of 32 values, exactly like the
+   CPU's `QVec`. Q, K and V all read the same input, so it runs once for the three of them.
+2. `matmat_int.comp` is `matmat.comp` with the same tiles, but four weights fit in one word instead of one
+   `vec4`. Shared memory traffic drops by four, and floats appear only once per block, to apply the scales.
+
+```glsl
+{{#include ../../../engine/src/gpu/shaders/matmat_int.comp:mi_main}}
+```
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> Q6_K stores weights as 0..63 and subtracts 32. The shader does that to four bytes at once with
+> `^ 0x20202020` and a multiply by 6. Why does flipping bit 5 work?
+
+Subtracting 32 from a 6-bit number is the same as flipping its top bit and reading the result as
+*signed*. The multiply then copies that sign bit into the byte's two unused top bits.
+
+**The compiler doesn't know the instruction.** naga can write it, but its GLSL front end has no function for
+it. We already repair `barrier()` in `build.rs`, so we use the same trick: the shader declares an empty
+`idot4`, and the build script swaps in the real body.
+
+```rust,ignore
+{{#include ../../../engine/build.rs:integer_dot}}
+```
+
+**Not every GPU has it.** It's an optional Vulkan feature: we ask whether it exists, then enable it. Without
+it, the engine quietly keeps the float shader. `--int8 0` forces the float one, for comparing.
+
+```rust,ignore
+{{#include ../../../engine/src/gpu/mod.rs:int_dot_feature}}
+```
+
+Reading a 201-token prompt, float and int8 alternating, median of three rounds:
+
+| | float | int8 | |
+|---|---|---|---|
+| SmolLM2-360M Q8_0 | 991 tok/s | **1453 tok/s** | 1.5× |
+| SmolLM2-1.7B Q4_K_M | 223 tok/s | **411 tok/s** | 1.8× |
+| Llama-3.2-3B Q4_K_M | 131 tok/s | **248 tok/s** | 1.9× |
+
+The price is accuracy. Against the exact reference the logits are now off by 0.7-1.0% instead of about 0.03%,
+so this path gets its own, looser limit in the test above. The CPU's int8 kernels are off by 1.9-2.5% on the
+same prompt, and the top token still matched the reference at every step.
+
+About 7% of the 1.7B's speed came from one condition. A 201-token prompt fills tiles of 64, 64, 64 and *8*
+tokens, and the last tile did a full tile's work. Now invocations without a token skip the maths.
+
+Generating text still uses the float mat-vec shaders, so its speed didn't change.
 
 > [!NOTE]
 > **What could be different**
@@ -414,9 +473,8 @@ Where it doesn't:
 > - **Cooperative matrices** (`VK_KHR_cooperative_matrix`) let a subgroup multiply small matrix
 >   tiles in one instruction, using matrix hardware where the GPU has it. llama.cpp's Vulkan
 >   backend uses them for prefill. We'd need glslc (or a newer naga) to compile them.
-> - **Integer dot products** (`VK_KHR_shader_integer_dot_product`, DP4a): quantize the activations
->   to int8, as the CPU does, and multiply four int8 pairs per instruction. Faster, and it would
->   give the GPU the CPU's rounding error too.
+> - **Integer dot products for decode too**: only prefill uses them. The mat-vec shaders could do the same,
+>   though decode is closer to the memory limit, so expect a smaller gain.
 > - **FlashAttention for prefill**: our prefill attention gives each (token, head) its own
 >   workgroups, so the K and V rows are re-read for every query token. FlashAttention tiles the
 >   *queries* too: a workgroup takes 16-64 query tokens and streams K/V tiles through shared memory

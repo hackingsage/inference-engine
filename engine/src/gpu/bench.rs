@@ -121,8 +121,9 @@ pub fn bench(path: &Path, p: usize, fast: Opts) -> Result<()> {
     let (s, chunk) = (fast.splits, fast.chunk);
     let configs = [
         ("GPU, previous chapter (1 workgroup/head, f32 KV)", Opts { chunk, ..Opts::CLASSIC }),
-        ("GPU, split attention, f32 KV", Opts { splits: s, kv_f16: false, chunk }),
-        ("GPU, split attention, f16 KV", Opts { splits: s, kv_f16: true, chunk }),
+        ("GPU, split attention, f32 KV", Opts { splits: s, kv_f16: false, chunk, int8: false }),
+        ("GPU, split attention, f16 KV", Opts { splits: s, kv_f16: true, chunk, int8: false }),
+        ("GPU, split attention, f16 KV, int8 prefill", Opts { splits: s, kv_f16: true, chunk, int8: true }),
     ];
     let mut rows = Vec::new();
     let mut by_token = 0.0;

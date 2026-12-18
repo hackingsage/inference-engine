@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use super::{
-    ADD_SPV, ATTENTION_SPLIT_F16_SPV, ATTENTION_SPLIT_SPV, ATTENTION_SPV, ATTN_MERGE_SPV, Buffer, Gpu, MATMAT_Q4_K_SPV,
+    ADD_SPV, ATTENTION_SPLIT_F16_SPV, ATTENTION_SPLIT_SPV, ATTENTION_SPV, ATTN_MERGE_SPV, Buffer, Gpu, MATMAT_INT_Q4_K_SPV,
+    MATMAT_INT_Q6_K_SPV, MATMAT_INT_Q8_0_SPV, MATMAT_Q4_K_SPV, QUANTIZE_SPV,
     MATMAT_Q6_K_SPV, MATMAT_Q8_0_SPV, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_BATCH_F16_SPV,
     ROPE_BATCH_SPV, ROPE_SPV, SILU_MUL_SPV, Timing, barrier, grid, upload,
 };
@@ -52,8 +53,13 @@ enum Op {
     MatMatQ8_0,
     MatMatQ4K,
     MatMatQ6K,
+    // "Integers on the GPU": int8 activations and the integer dot product instruction.
+    Quantize,
+    MatMatIntQ8_0,
+    MatMatIntQ4K,
+    MatMatIntQ6K,
 }
-const PROGRAMS: [(&[u8], u32, u32); 16] = [
+const PROGRAMS: [(&[u8], u32, u32); 20] = [
     (MATVEC_Q8_0_SPV, 4, 2),
     (MATVEC_Q4_K_SPV, 3, 2),
     (MATVEC_Q6_K_SPV, 4, 2),
@@ -70,6 +76,10 @@ const PROGRAMS: [(&[u8], u32, u32); 16] = [
     (MATMAT_Q8_0_SPV, 5, 2),
     (MATMAT_Q4_K_SPV, 4, 2),
     (MATMAT_Q6_K_SPV, 5, 2),
+    (QUANTIZE_SPV, 4, 1),
+    (MATMAT_INT_Q8_0_SPV, 6, 2),
+    (MATMAT_INT_Q4_K_SPV, 5, 2),
+    (MATMAT_INT_Q6_K_SPV, 6, 2),
 ];
 // ANCHOR_END: program
 
@@ -160,12 +170,15 @@ pub struct Opts {
     pub kv_f16: bool,
     /// Tokens per batched-prefill submit (0 = no batched prefill: `prefill` is unavailable).
     pub chunk: usize,
+    /// Batched prefill rounds activations to int8 and uses the integer dot product instruction.
+    /// Ignored (f32 is used) on a GPU without it.
+    pub int8: bool,
 }
 
 impl Opts {
-    pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0 };
+    pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0, int8: false };
     /// The defaults `gpu-generate` uses, picked by `engine gpu-bench` on the author's laptop.
-    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128 };
+    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128, int8: true };
 }
 
 /// Splits per (token, head) in prefill attention. A chunk already has chunk x n_heads independent
@@ -206,7 +219,7 @@ pub struct GpuModel<'g, 'a> {
 // ANCHOR_END: gpu_model
 
 impl<'g, 'a> GpuModel<'g, 'a> {
-    pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize, opts: Opts) -> Result<GpuModel<'g, 'a>> {
+    pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize, mut opts: Opts) -> Result<GpuModel<'g, 'a>> {
         // shortcut: no shaders for Q/K/V biases or NeoX RoPE yet, so Qwen2 runs on the CPU only.
         if model.cfg.neox || model.layers.iter().any(|l| l.qkv_bias.is_some()) {
             return Err("the GPU backend supports Llama-architecture models only (no Qwen2 yet); use the CPU".into());
@@ -220,6 +233,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         if opts.kv_f16 && opts.splits == 0 {
             return Err("an f16 KV cache needs the split attention shader (splits > 0)".into());
         }
+        opts.int8 &= gpu.int_dot;
         let kv_elem = if opts.kv_f16 { 2 } else { 4 }; // bytes per cached K or V value
         let max_x = gpu.props.limits.max_compute_work_group_count[0];
 
@@ -404,16 +418,45 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 twin.insert(b, bufs.len() - 1);
             }
             (px, pcs) = (twin[&x], twin[&rope_cs]);
+            // int8 twins of whichever activation is being multiplied right now, and their block scales.
+            let xq = bufs.len();
+            if opts.int8 {
+                let widest = c.dim.max(q_dim).max(c.hidden_dim);
+                bufs.push(gpu.buffer(chunk * widest)?);
+                bufs.push(gpu.buffer(chunk * widest / 32 * 8)?);
+            }
             let tw = |b: usize| twin.get(&b).copied().unwrap_or(b); // weights, norms, caches: shared
             let rows_wide = |n: usize| [n.div_ceil(64) as u32, 1];
             // Every step but the last two (final norm, output head): prefill only fills the KV cache.
             for st in &steps[..steps.len() - 2] {
-                let bufs: Vec<usize> = st.bufs.iter().map(|&b| tw(b)).collect();
+                let mut bufs: Vec<usize> = st.bufs.iter().map(|&b| tw(b)).collect();
+                // ANCHOR: quantize_step
+                let matvec = matches!(st.op, Op::MatVecQ8_0 | Op::MatVecQ4K | Op::MatVecQ6K);
+                if opts.int8 && matvec {
+                    let cols = st.push[1];
+                    let input = bufs.len() - 2;
+                    // `wait` marks the first mat-vec to read a new input, so that is when to convert it:
+                    // wk and wv reuse wq's int8 activations, w_up reuses w_gate's.
+                    if st.wait {
+                        prefill.push(Step {
+                            op: Op::Quantize,
+                            bufs: vec![bufs[input], xq, xq + 1, pos],
+                            groups: rows_wide(chunk * cols as usize / 32),
+                            push: vec![cols],
+                            wait: true,
+                        });
+                    }
+                    bufs.splice(input..=input, [xq, xq + 1]);
+                }
+                // ANCHOR_END: quantize_step
                 let mut next = Step { op: st.op, bufs, groups: st.groups, push: st.push.clone(), wait: st.wait };
                 match st.op {
                     Op::RmsNorm => next.groups = [chunk as u32, 1], // one workgroup per row
                     Op::MatVecQ8_0 | Op::MatVecQ4K | Op::MatVecQ6K => {
                         next.op = match st.op {
+                            Op::MatVecQ8_0 if opts.int8 => Op::MatMatIntQ8_0,
+                            Op::MatVecQ4K if opts.int8 => Op::MatMatIntQ4K,
+                            Op::MatVecQ6K if opts.int8 => Op::MatMatIntQ6K,
                             Op::MatVecQ8_0 => Op::MatMatQ8_0,
                             Op::MatVecQ4K => Op::MatMatQ4K,
                             _ => Op::MatMatQ6K,
@@ -859,7 +902,7 @@ pub fn generate(path: &Path, prompt: &str, max_tokens: usize, ctx: usize, check:
         gm.dispatches,
         gm.barriers
     );
-    eprintln!("{opts:?} | KV cache {:.0} MB | prefill: {} dispatches per chunk", gm.kv_bytes as f64 / 1e6, gm.prefill_dispatches);
+    eprintln!("{:?} | KV cache {:.0} MB | prefill: {} dispatches per chunk", gm.opts, gm.kv_bytes as f64 / 1e6, gm.prefill_dispatches);
     let ids = tok.encode(prompt);
     if ids.is_empty() || ids.len() >= gm.ctx {
         return Err(format!("prompt is {} tokens, context is {}", ids.len(), gm.ctx).into());
@@ -970,8 +1013,9 @@ mod tests {
             assert!(ids.len() > 32 && ids.len() < 48, "{} prompt tokens: want 3 chunks of 16", ids.len());
             // f16 rounds every cached K and V value (~3 decimal digits): the error vs the f32
             // reference grows from ~1e-6 to ~4e-4 (measured), still 50x below the CPU's int8 error.
-            for (kv_f16, tol) in [(false, 1e-3), (true, 3e-3)] {
-                let opts = Opts { splits: 8, kv_f16, chunk: 16 };
+            // int8 activations round like the CPU's kernels do, so they get the CPU's kind of tolerance.
+            for (kv_f16, int8, tol) in [(false, false, 1e-3), (true, false, 3e-3), (true, true, 5e-2)] {
+                let opts = Opts { splits: 8, kv_f16, chunk: 16, int8 };
                 let mut gm = GpuModel::new(&gpu, &model, 256, opts).unwrap();
                 let run = run_gpu(&mut gm, &tok, &ids, 6, true, |_| {}).unwrap();
                 let (ck, _) = check_against_cpu(&model, 256, &run, false);

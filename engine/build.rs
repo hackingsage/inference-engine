@@ -19,7 +19,7 @@ mod shaders {
     // ANCHOR: shaders
     /// (output name, source file, preprocessor defines). One source can become several shaders:
     /// matmat.comp is compiled once per weight type, rope and attention once per KV-cache type.
-    pub const SHADERS: [(&str, &str, &[&str]); 16] = [
+    pub const SHADERS: [(&str, &str, &[&str]); 20] = [
         ("add", "add", &[]),
         ("matvec_q8_0", "matvec_q8_0", &[]),
         ("matvec_q4_k", "matvec_q4_k", &[]),
@@ -37,6 +37,11 @@ mod shaders {
         ("matmat_q8_0", "matmat", &["Q8_0"]),
         ("matmat_q4_k", "matmat", &["Q4_K"]),
         ("matmat_q6_k", "matmat", &["Q6_K"]),
+        // The same with int8 activations and the integer dot product instruction.
+        ("quantize", "quantize", &[]),
+        ("matmat_int_q8_0", "matmat_int", &["Q8_0"]),
+        ("matmat_int_q4_k", "matmat_int", &["Q4_K"]),
+        ("matmat_int_q6_k", "matmat_int", &["Q6_K"]),
     ];
     // ANCHOR_END: shaders
 
@@ -60,6 +65,9 @@ mod shaders {
             }
             for (_, f) in module.functions.iter_mut() {
                 workgroup_barriers(&mut f.body);
+                if f.name.as_deref() == Some("idot4") {
+                    integer_dot(f);
+                }
             }
             // IMMEDIATES = push constants (naga's newer name for them).
             let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
@@ -109,4 +117,22 @@ mod shaders {
         }
     }
     // ANCHOR_END: barrier_fix
+
+    // ANCHOR: integer_dot
+    /// naga can emit the integer dot product instruction, but its GLSL frontend has no function for
+    /// it. So the shader declares `int idot4(uint a, uint b)` and we swap the body for
+    /// `return dot4I8Packed(a, b)`, written directly in naga's IR.
+    fn integer_dot(f: &mut naga::Function) {
+        use naga::{Expression as E, Span, Statement as S};
+        f.expressions.clear();
+        f.local_variables.clear();
+        f.named_expressions.clear();
+        let arg = f.expressions.append(E::FunctionArgument(0), Span::UNDEFINED);
+        let arg1 = Some(f.expressions.append(E::FunctionArgument(1), Span::UNDEFINED));
+        let dot = E::Math { fun: naga::MathFunction::Dot4I8Packed, arg, arg1, arg2: None, arg3: None };
+        let dot = f.expressions.append(dot, Span::UNDEFINED);
+        let emit = S::Emit(naga::Range::new_from_bounds(dot, dot));
+        f.body = naga::Block::from_vec(vec![emit, S::Return { value: Some(dot) }]);
+    }
+    // ANCHOR_END: integer_dot
 }

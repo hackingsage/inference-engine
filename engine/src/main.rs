@@ -106,6 +106,7 @@ fn run() -> Result<()> {
                 splits: args.num("splits", d.splits)?,
                 kv_f16: args.num("kv-f16", d.kv_f16 as u8)? != 0,
                 chunk: args.num("chunk", d.chunk)?,
+                int8: args.num("int8", d.int8 as u8)? != 0,
             };
             return gpu::generate(
                 Path::new(args.req("model")?),
@@ -118,7 +119,7 @@ fn run() -> Result<()> {
         }
         "gpu-bench" => {
             let d = gpu::Opts::FAST;
-            let fast = gpu::Opts { splits: args.num("splits", d.splits)?, kv_f16: true, chunk: args.num("chunk", d.chunk)? };
+            let fast = gpu::Opts { splits: args.num("splits", d.splits)?, kv_f16: true, chunk: args.num("chunk", d.chunk)?, ..d };
             return gpu::bench(Path::new(args.req("model")?), args.num("prompt-tokens", 500)?, fast);
         }
         _ => {}

@@ -39,6 +39,10 @@ pub const ATTN_MERGE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attn
 pub const MATMAT_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q8_0.spv"));
 pub const MATMAT_Q4_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q4_k.spv"));
 pub const MATMAT_Q6_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_q6_k.spv"));
+pub const QUANTIZE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quantize.spv"));
+pub const MATMAT_INT_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_int_q8_0.spv"));
+pub const MATMAT_INT_Q4_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_int_q4_k.spv"));
+pub const MATMAT_INT_Q6_K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matmat_int_q6_k.spv"));
 
 // ANCHOR: gpu
 /// One Vulkan device with one compute queue: everything needed to run a compute shader.
@@ -51,6 +55,8 @@ pub struct Gpu {
     /// The queue family we submit to, and whether it is compute-only (see `pick_queue_family`).
     pub family: u32,
     pub compute_only: bool,
+    /// The integer dot product instruction (VK_KHR_shader_integer_dot_product) is available and enabled.
+    pub int_dot: bool,
     /// Which bits of a timestamp are valid (0 = this queue family has no timestamps).
     timestamp_mask: u64,
     device: ash::Device,
@@ -118,8 +124,27 @@ impl Gpu {
 
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-        // SAFETY: `qinfo` points at live data; `family` is a valid index for `pdev`.
-        let device = unsafe { instance.create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo), None)? };
+        // ANCHOR: int_dot_feature
+        // Optional features must be asked for twice: does the GPU have it, then "enable it, please".
+        let ext = ash::khr::shader_integer_dot_product::NAME;
+        let mut dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+        // SAFETY: valid `pdev`; `dot` outlives the query that fills it in. We only query the feature
+        // struct when the extension it belongs to exists.
+        let int_dot = unsafe {
+            let exts = instance.enumerate_device_extension_properties(pdev)?;
+            exts.iter().any(|e| e.extension_name_as_c_str() == Ok(ext)) && {
+                instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut dot));
+                dot.shader_integer_dot_product == vk::TRUE
+            }
+        };
+        let names = [ext.as_ptr()];
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo);
+        if int_dot {
+            info = info.enabled_extension_names(&names).push_next(&mut dot);
+        }
+        // SAFETY: `info` points at live data; `family` is a valid index for `pdev`.
+        let device = unsafe { instance.create_device(pdev, &info, None)? };
+        // ANCHOR_END: int_dot_feature
         std::mem::forget(partial);
 
         // From here on, `Drop for Gpu` cleans up after any error: it destroys the device and instance,
@@ -132,6 +157,7 @@ impl Gpu {
             mem_props,
             family,
             compute_only: !flags[family as usize].contains(vk::QueueFlags::GRAPHICS),
+            int_dot,
             timestamp_mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
             device,
             queue: vk::Queue::null(),
