@@ -355,7 +355,28 @@ Baseline (the commit before this chapter) against the final engine, both built i
 At ~84 GB/s measured bandwidth the 360M roofline is ~218 tok/s, so a 9.7 ms forward() step is about
 **47%** of it, up from 33%. The best individual runs reach 7.4 ms, or 62%.
 
-<!-- 1.7B scoreboard: see below -->
+The same comparison for SmolLM2-1.7B (Q4_K_M) ran while other programs were loading the machine
+heavily: the bandwidth test inside those ten runs ranged from 27 to 82 GB/s. Here are the medians
+anyway, because hiding a messy measurement is worse than showing it:
+
+| SmolLM2-1.7B (Q4_K_M) | baseline | final | speedup |
+|---|---|---|---|
+| decode, `generate` | 15.1 tok/s | 18.6 tok/s | 1.23x |
+| forward() step | 65.9 ms | 33.4 ms | 1.97x |
+| batch 1 | 58.5 ms | 43.1 ms | 1.36x |
+| batch 4 | 185.1 ms | 91.9 ms | 2.01x |
+| batch 16 | 484.8 ms | 292.4 ms | 1.66x |
+
+Read it as "every row got faster, by somewhere between 1.2x and 2x", not as precise speedups. The
+best of the five forward() steps was 48.6 ms before and 22.1 ms after; 22.1 ms is 45 tok/s, about
+**57%** of the 1.7B roofline (~80 tok/s at 84 GB/s). The in-process A/B tables above, where both
+sides share the noise, are the stronger evidence for each individual change.
+
+> [!CAUTION]
+> Notice what *didn't* happen: nothing reached the roofline. Even the best 360M step is ~60% of it.
+> The remaining gap is the serial work between parallel regions (RoPE, norms, residuals: "other"),
+> attention, and the fact that 14 cores issuing loads still don't saturate this memory system on
+> short matmuls. Each is a smaller, harder step than the ones in this chapter.
 
 ## What we learned
 
