@@ -39,6 +39,8 @@ mdbook serve book --open
 | Correctness | tokenizer matches HF 11/11; Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
 | Serving | Continuous batching over a paged KV cache with prefix sharing (`engine serve --max-seqs 8`); at 8 clients, median time to first token 11.5 s -> 3.0 s vs one-at-a-time |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming, native tool calls), `/v1/models`, `/healthz`, `/metrics` with latency histograms |
+| More models | SmolLM2, **Qwen2.5** (1.5B/3B) and **Llama 3.2** (3B): tokenizers match Hugging Face 15/15 on each family; agent evals 29/60 (SmolLM2-1.7B) -> 50/60 (Qwen2.5-3B) -> 52/60 (Llama-3.2-3B) |
+| Speculative decoding | `--draft` / `--spec-k`: output identical to greedy (tested); on this CPU it's *slower* (18.9 vs 21.5 tok/s), because verifying k tokens costs ~k steps here; see the book for where it wins |
 | Constrained decoding | `--json true` / `response_format: json_object`: a JSON pushdown automaton masks invalid tokens (~1 ms/step); malformed agent replies on 1.7B: 17 -> 0 |
 | GPU (Vulkan, `--features vulkan`) | whole decode forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; ties the idle CPU on 1.7B (~34 tok/s) |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
