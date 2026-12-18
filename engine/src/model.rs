@@ -26,6 +26,8 @@ pub struct Config {
     pub max_ctx: usize,
     pub rope_theta: f32,
     pub norm_eps: f32,
+    /// RoPE rotates dimension i with i + head_dim/2 ("NeoX" style, Qwen2) instead of adjacent pairs.
+    pub neox: bool,
 }
 
 pub(crate) struct Layer<'a> {
@@ -38,6 +40,18 @@ pub(crate) struct Layer<'a> {
     pub(crate) w_gate: Weight<'a>,
     pub(crate) w_up: Weight<'a>,
     pub(crate) w_down: Weight<'a>,
+    /// Qwen2 adds a bias vector after the Q, K and V projections; Llama has none.
+    pub(crate) qkv_bias: Option<[Vec<f32>; 3]>,
+}
+
+impl Layer<'_> {
+    /// Add the Q/K/V biases (if any) to a batch of token rows.
+    pub(crate) fn add_qkv_bias(&self, q: &mut [f32], k: &mut [f32], v: &mut [f32]) {
+        let Some([bq, bk, bv]) = &self.qkv_bias else { return };
+        for (rows, b) in [(q, bq), (k, bk), (v, bv)] {
+            rows.chunks_exact_mut(b.len()).for_each(|r| r.iter_mut().zip(b).for_each(|(x, b)| *x += b));
+        }
+    }
 }
 
 pub struct Model<'a> {
@@ -75,11 +89,12 @@ fn vector(g: &Gguf, name: &str, len: usize) -> Result<Vec<f32>> {
 impl<'a> Model<'a> {
     pub fn load(g: &'a Gguf) -> Result<Model<'a>> {
         let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("?");
-        if arch != "llama" {
-            return Err(format!("architecture '{arch}' not supported (only 'llama')").into());
+        // Qwen2 is Llama plus Q/K/V biases and NeoX-style RoPE; the metadata keys use the arch name.
+        if arch != "llama" && arch != "qwen2" {
+            return Err(format!("architecture '{arch}' not supported (only 'llama' and 'qwen2')").into());
         }
-        let u = |k: &str| g.get_u64(&format!("llama.{k}")).map(|v| v as usize);
-        let f = |k: &str, default: f32| g.get(&format!("llama.{k}")).and_then(Value::as_f32).unwrap_or(default);
+        let u = |k: &str| g.get_u64(&format!("{arch}.{k}")).map(|v| v as usize);
+        let f = |k: &str, default: f32| g.get(&format!("{arch}.{k}")).and_then(Value::as_f32).unwrap_or(default);
 
         // ANCHOR: load_shapes
         let dim = u("embedding_length")?;
@@ -104,6 +119,7 @@ impl<'a> Model<'a> {
             max_ctx: u("context_length")?,
             rope_theta: f("rope.freq_base", 10000.0),
             norm_eps: f("attention.layer_norm_rms_epsilon", 1e-5),
+            neox: arch == "qwen2",
         };
 
         let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
@@ -120,6 +136,14 @@ impl<'a> Model<'a> {
                 w_gate: weight(g, &n("ffn_gate"), cfg.hidden_dim, dim)?,
                 w_up: weight(g, &n("ffn_up"), cfg.hidden_dim, dim)?,
                 w_down: weight(g, &n("ffn_down"), dim, cfg.hidden_dim)?,
+                qkv_bias: match g.tensor(&format!("blk.{l}.attn_q.bias")) {
+                    Some(_) => Some([
+                        vector(g, &format!("blk.{l}.attn_q.bias"), q_dim)?,
+                        vector(g, &format!("blk.{l}.attn_k.bias"), kv_dim)?,
+                        vector(g, &format!("blk.{l}.attn_v.bias"), kv_dim)?,
+                    ]),
+                    None => None,
+                },
             });
         }
 
@@ -180,6 +204,11 @@ impl<'a> Model<'a> {
                 ],
                 &s.xb,
                 &s.xq,
+            );
+            layer.add_qkv_bias(
+                &mut s.q,
+                &mut s.key_cache[cache_off..cache_off + kv_dim],
+                &mut s.value_cache[cache_off..cache_off + kv_dim],
             );
             self.rope(&mut s.q, pos);
             self.rope(&mut s.key_cache[cache_off..cache_off + kv_dim], pos);
@@ -261,12 +290,14 @@ impl<'a> Model<'a> {
                 matmul_batch(&mut q, &layer.wq, &xb, &xq, n);
                 matmul_batch(&mut k, &layer.wk, &xb, &xq, n);
                 matmul_batch(&mut v, &layer.wv, &xb, &xq, n);
+                layer.add_qkv_bias(&mut q, &mut k, &mut v);
                 let layer_off = l * s.ctx * kv_dim;
                 for t in 0..n {
                     let pos = p0 + t;
                     self.rope(&mut q[t * q_dim..(t + 1) * q_dim], pos);
                     self.rope(&mut k[t * kv_dim..(t + 1) * kv_dim], pos);
                 }
+                // (biases were added right after the matmuls, before RoPE)
                 // Write the whole chunk's K and V into the cache before anyone attends.
                 let dst = layer_off + p0 * kv_dim..layer_off + (p0 + n) * kv_dim;
                 s.key_cache[dst.clone()].copy_from_slice(&k);
@@ -320,6 +351,19 @@ impl<'a> Model<'a> {
     /// GGUF's Llama converter permutes Q/K weights so adjacent pairs are rotated (llama.cpp "NORM" mode).
     // ANCHOR: rope
     pub(crate) fn rope(&self, v: &mut [f32], pos: usize) {
+        if self.cfg.neox {
+            // NeoX style: dimension i pairs with i + half (Qwen2's weights aren't permuted on conversion).
+            let half = self.cfg.head_dim / 2;
+            for head in v.chunks_exact_mut(self.cfg.head_dim) {
+                for (i, &inv) in self.rope_inv_freq.iter().enumerate() {
+                    let (sin, cos) = (pos as f32 * inv).sin_cos();
+                    let (a, b) = (head[i], head[i + half]);
+                    head[i] = a * cos - b * sin;
+                    head[i + half] = a * sin + b * cos;
+                }
+            }
+            return;
+        }
         for head in v.chunks_exact_mut(self.cfg.head_dim) {
             for (pair, &inv) in head.chunks_exact_mut(2).zip(&self.rope_inv_freq) {
                 let (sin, cos) = (pos as f32 * inv).sin_cos();

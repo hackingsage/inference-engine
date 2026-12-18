@@ -56,6 +56,7 @@ impl<'a> Model<'a> {
             rmsnorm_rows(&mut xb, &x, &layer.attn_norm, c.norm_eps, c.dim);
             xq.quantize(&xb);
             matmul_batch_fused(&mut [(&mut q, &layer.wq), (&mut k, &layer.wk), (&mut v, &layer.wv)], &xb, &xq, n);
+            layer.add_qkv_bias(&mut q, &mut k, &mut v);
             // RoPE at each token's own position, then write K/V into its sequence's block.
             for (t, &(i, pos)) in who.iter().enumerate() {
                 self.rope(&mut q[t * q_dim..(t + 1) * q_dim], pos);
@@ -132,7 +133,15 @@ mod tests {
     /// in ONE batch against each run alone through Part II's forward_prefill.
     #[test]
     fn mixed_batch_matches_separate_runs() {
-        let path = std::path::Path::new("../models/smollm2-360m-instruct-q8_0.gguf");
+        // Llama (adjacent-pair RoPE) and Qwen2 (Q/K/V biases + NeoX RoPE) exercise different code.
+        for name in ["smollm2-360m-instruct-q8_0.gguf", "qwen2.5-1.5b-instruct-q4_k_m.gguf"] {
+            mixed_batch_case(name);
+        }
+    }
+
+    fn mixed_batch_case(name: &str) {
+        let path = std::path::Path::new("../models").join(name);
+        let path = path.as_path();
         if !path.exists() {
             eprintln!("skipping: {} not found", path.display());
             return;
