@@ -26,6 +26,11 @@ CASES = [
     "emoji 🐍🚀 and accents café naïve",
     "URL: https://example.com/a?b=c&d=e",
     "tabs\tand\r\nwindows newlines",
+    # Rules that differ between GPT-2, Llama 3 and Qwen2 pre-tokenizers:
+    "Call 1234567 or 89, I'M SURE THEY'LL ANSWER",
+    "(parenthesized) [brackets] {braces} \"quotes\" -dash",
+    "end of line   \n   \n\tindented",
+    "日本語のテキストと English mixed, नमस्ते",
 ]
 
 

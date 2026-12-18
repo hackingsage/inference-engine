@@ -27,6 +27,10 @@ pub struct Tokenizer {
     /// Tokens that end generation (EOS plus chat "end of turn" markers).
     pub eog: Vec<u32>,
     split_digits: bool,
+    /// Llama 3 / Qwen2 pre-tokenizer: Some(max digits per number group: 3 for Llama 3, 1 for Qwen2).
+    llama3_digits: Option<usize>,
+    /// Llama 3's `ignore_merges`: a word that is itself a vocabulary entry is one token, no BPE.
+    whole_word_first: bool,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
 }
@@ -103,10 +107,21 @@ impl Tokenizer {
         }
 
         let byte_enc = byte_encoder();
+        let pre = g.get("tokenizer.ggml.pre").and_then(Value::as_str);
         Ok(Tokenizer {
             bos: id_of("tokenizer.ggml.bos_token_id"),
-            add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(false),
-            split_digits: g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("smollm"),
+            // Llama 3 GGUFs often omit the key; llama.cpp and HF both prepend BOS for that family.
+            add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(matches!(
+                g.get("tokenizer.ggml.pre").and_then(Value::as_str),
+                Some("llama-bpe" | "llama3" | "smaug-bpe")
+            )),
+            split_digits: pre == Some("smollm"),
+            llama3_digits: match pre {
+                Some("llama-bpe" | "llama3" | "smaug-bpe") => Some(3),
+                Some("qwen2") => Some(1),
+                _ => None,
+            },
+            whole_word_first: matches!(pre, Some("llama-bpe" | "llama3" | "smaug-bpe")),
             byte_dec: byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect(),
             byte_enc,
             vocab,
@@ -166,7 +181,11 @@ impl Tokenizer {
     // ANCHOR_END: encode
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
-        for word in pretokenize(text, self.split_digits) {
+        let words = match self.llama3_digits {
+            Some(d) => pretokenize_llama3(text, d),
+            None => pretokenize(text, self.split_digits),
+        };
+        for word in words {
             let mapped: String = word.bytes().map(|b| self.byte_enc[b as usize]).collect();
             self.bpe(&mapped, out);
         }
@@ -176,6 +195,12 @@ impl Tokenizer {
     /// (Faster: a priority queue over pairs + linked list of symbols, as in tiktoken/HF tokenizers.)
     // ANCHOR: bpe
     fn bpe(&self, word: &str, out: &mut Vec<u32>) {
+        if self.whole_word_first {
+            if let Some(&id) = self.ids.get(word) {
+                out.push(id);
+                return;
+            }
+        }
         let mut syms: Vec<u32> =
             word.chars().filter_map(|c| self.ids.get(c.encode_utf8(&mut [0; 4]) as &str).copied()).collect();
         loop {
@@ -315,9 +340,85 @@ pub fn pretokenize(text: &str, split_digits: bool) -> Vec<&str> {
 }
 // ANCHOR_END: pretokenize
 
+// ANCHOR: pretokenize_llama3
+/// Llama 3's and Qwen2's pre-tokenizer, as a scanner. The regex (Qwen2 has \p{N} instead of \p{N}{1,3}):
+///   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// Differences from GPT-2's: contractions are case-insensitive, ANY single non-letter, non-digit,
+/// non-newline character (not just a space) can lead a word ("(hello" is one piece), numbers come in
+/// groups of at most `max_digits`, and runs of whitespace ending in a newline stay together.
+pub fn pretokenize_llama3(text: &str, max_digits: usize) -> Vec<&str> {
+    let cs: Vec<(usize, char)> = text.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| cs.get(i).map(|&(_, c)| c);
+    let byte = |i: usize| cs.get(i).map_or(text.len(), |&(b, _)| b);
+    let letter = |c: char| c.is_alphabetic();
+    let number = |c: char| c.is_numeric();
+    let newline = |c: char| c == '\r' || c == '\n';
+    let other = |c: char| !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric();
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let start = i;
+        let c = cs[i].1;
+        if c == '\'' {
+            let rest = text[byte(i + 1)..].to_ascii_lowercase();
+            if let Some(s) = ["re", "ve", "ll", "s", "t", "m", "d"].iter().find(|s| rest.starts_with(**s)) {
+                i += 1 + s.len();
+                out.push(&text[byte(start)..byte(i)]);
+                continue;
+            }
+        }
+        let lead = !newline(c) && !letter(c) && !number(c); // the optional [^\r\n\p{L}\p{N}]
+        if letter(c) || (lead && at(i + 1).is_some_and(letter)) {
+            i += 1;
+            while at(i).is_some_and(letter) {
+                i += 1;
+            }
+        } else if number(c) {
+            while i - start < max_digits && at(i).is_some_and(number) {
+                i += 1;
+            }
+        } else if other(c) || (c == ' ' && at(i + 1).is_some_and(other)) {
+            i += (c == ' ') as usize;
+            while at(i).is_some_and(other) {
+                i += 1;
+            }
+            while at(i).is_some_and(newline) {
+                i += 1;
+            }
+        } else {
+            // Whitespace. \s*[\r\n]+ : if the run contains a newline, it ends after the last newline.
+            let mut j = i;
+            while at(j).is_some_and(char::is_whitespace) {
+                j += 1;
+            }
+            if let Some(k) = (i..j).rev().find(|&k| newline(cs[k].1)) {
+                i = k + 1;
+            } else {
+                // \s+(?!\S) then \s+, exactly as in GPT-2's rules.
+                i = if j < n && j - i > 1 { j - 1 } else { j };
+            }
+        }
+        out.push(&text[byte(start)..byte(i)]);
+    }
+    out
+}
+// ANCHOR_END: pretokenize_llama3
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretokenize_llama3_rules() {
+        assert_eq!(pretokenize_llama3("Hello world", 3), ["Hello", " world"]);
+        assert_eq!(pretokenize_llama3("(hello) I'M", 3), ["(hello", ")", " I", "'M"]);
+        assert_eq!(pretokenize_llama3("year 20245", 3), ["year", " ", "202", "45"]);
+        assert_eq!(pretokenize_llama3("year 20245", 1), ["year", " ", "2", "0", "2", "4", "5"]);
+        assert_eq!(pretokenize_llama3("a  \n\n  b", 3), ["a", "  \n\n", " ", " b"]);
+        assert_eq!(pretokenize_llama3("x!!\n\ny", 3), ["x", "!!\n\n", "y"]);
+    }
 
     #[test]
     fn pretokenize_gpt2_rules() {
