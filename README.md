@@ -41,6 +41,14 @@ mdbook serve book --open
 | GPU (Vulkan, `--features vulkan`) | whole decode forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; ties the idle CPU on 1.7B (~34 tok/s) |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
+## Credits
+
+**Arul Tripathi** started this project, set its direction and decided its scope: which models,
+which optimizations, which features to build, and what to measure. Arul also reviewed the results as
+they came in. The **code and the documentation** (including the book) were written with **Claude**,
+Anthropic's AI, working as an engineering partner under Arul's direction. All measurements in the book
+come from runs on Arul's laptop.
+
 ## Chat app
 
 Run the engine and the gateway (below), then open **http://127.0.0.1:8080/**: a ChatGPT-style chat that
