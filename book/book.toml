@@ -1,7 +1,7 @@
 [book]
 title = "Inference From Scratch"
 description = "Build an LLM inference engine (Rust), an OpenAI-compatible server (Go) and an agent (Python), from the first byte to the GPU."
-authors = ["hackingsage"]
+authors = ["Arul Tripathi"]
 language = "en"
 src = "src"
 

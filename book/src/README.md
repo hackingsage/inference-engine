@@ -57,9 +57,9 @@ If you can multiply two numbers and add up a list, you can follow the math.
 
 ## How this book was built
 
-This project was started and directed by **Arul Tripathi**, who chose what to build and checked
-the results. The code and this book were written with **Claude**, Anthropic's AI, working as an
-engineering partner under Arul's direction.
+This is a project by **Arul Tripathi**, who conceived it, chose what to build at every stage, and ran
+and checked everything on the laptop described below. It was built with **Claude** (Anthropic) as an
+AI pair programmer, which wrote much of the code and drafted this book under Arul's direction.
 
 The book and the code live in the same repository, and every code listing is pulled straight from
 the real source files when the book is built. If a listing shows `model.rs`, that *is* `model.rs`.

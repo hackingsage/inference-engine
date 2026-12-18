@@ -1,5 +1,7 @@
 # Inference Engine: a learning journey
 
+*by [Arul Tripathi](https://github.com/hackingsage)*
+
 [![Read the book](https://img.shields.io/badge/read%20the%20book-Inference%20From%20Scratch-blue?style=for-the-badge)](https://hackingsage.github.io/inference-engine/)
 [![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
 
@@ -41,13 +43,18 @@ mdbook serve book --open
 | GPU (Vulkan, `--features vulkan`) | whole decode forward pass on the Intel Arc iGPU (`engine gpu-generate`), logits within ~5e-6 of an exact f32 CPU reference; ties the idle CPU on 1.7B (~34 tok/s) |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
-## Credits
+## About
 
-**Arul Tripathi** started this project, set its direction and decided its scope: which models,
-which optimizations, which features to build, and what to measure. Arul also reviewed the results as
-they came in. The **code and the documentation** (including the book) were written with **Claude**,
-Anthropic's AI, working as an engineering partner under Arul's direction. All measurements in the book
-come from runs on Arul's laptop.
+**Inference From Scratch** is a project by **Arul Tripathi**.
+
+Arul conceived it and designed its shape: a Rust inference engine, a Go serving gateway and a Python
+agent, plus a book that teaches every line of them. Arul chose each major direction as the project
+grew (SIMD kernels and K-quants, continuous batching over a paged KV cache, a Vulkan GPU backend,
+constrained decoding, a ChatGPT-style chat app with memory, observability and production deployment),
+and tested the results on Arul's own laptop, where every benchmark in the book was measured.
+
+It was built with **Claude** (Anthropic) as an AI pair programmer, which wrote much of the code and
+drafted the documentation under Arul's direction.
 
 ## Chat app
 
