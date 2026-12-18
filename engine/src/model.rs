@@ -9,7 +9,7 @@
 //! Read alongside Karpathy's llama2.c `forward()`; this is the same algorithm reading GGUF weights.
 
 use crate::gguf::{DType, Gguf, Result, Value};
-use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, silu, softmax};
+use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, softmax};
 use crate::quant::QVec;
 use rayon::prelude::*;
 
@@ -185,10 +185,11 @@ impl<'a> Model<'a> {
             self.rope(&mut s.key_cache[cache_off..cache_off + kv_dim], pos);
 
             // Each head attends over all cached positions 0..=pos. Heads are independent -> parallel.
+            let t_att = ops::prof::time(ops::prof::ATTENTION);
             let layer_k = &s.key_cache[l * s.ctx * kv_dim..];
             let layer_v = &s.value_cache[l * s.ctx * kv_dim..];
             let q = &s.q;
-            s.xb2.par_chunks_mut(hd).zip(s.att.par_chunks_mut(s.ctx)).enumerate().for_each(|(h, (out, att))| {
+            crate::threadpool::for_each_chunk2(&mut s.xb2, hd, &mut s.att, s.ctx, |h, out, att| {
                 let qh = &q[h * hd..(h + 1) * hd];
                 let kv_off = (h / kv_mul) * hd;
                 for t in 0..=pos {
@@ -203,6 +204,7 @@ impl<'a> Model<'a> {
                     out.iter_mut().zip(v).for_each(|(o, vv)| *o += a * vv);
                 }
             });
+            drop(t_att);
             s.xq.quantize(&s.xb2);
             matmul(&mut s.xb, &layer.wo, &s.xb2, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d); // residual connection
@@ -211,7 +213,7 @@ impl<'a> Model<'a> {
             rmsnorm(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
             s.xq.quantize(&s.xb);
             matmul_fused(&mut [(&mut s.hb, &layer.w_gate), (&mut s.hb2, &layer.w_up)], &s.xb, &s.xq);
-            s.hb.iter_mut().zip(&s.hb2).for_each(|(g, u)| *g = silu(*g) * u);
+            ops::swiglu(&mut s.hb, &s.hb2);
             s.xq.quantize(&s.hb);
             matmul(&mut s.xb, &layer.w_down, &s.hb, &s.xq);
             s.x.iter_mut().zip(&s.xb).for_each(|(x, d)| *x += d);
@@ -297,7 +299,7 @@ impl<'a> Model<'a> {
                 xq.quantize(&xb);
                 matmul_batch(&mut hb, &layer.w_gate, &xb, &xq, n);
                 matmul_batch(&mut hb2, &layer.w_up, &xb, &xq, n);
-                hb.iter_mut().zip(&hb2).for_each(|(g, u)| *g = silu(*g) * u);
+                ops::swiglu(&mut hb, &hb2);
                 xq.quantize(&hb);
                 matmul_batch(&mut xb, &layer.w_down, &hb, &xq, n);
                 x.iter_mut().zip(&xb).for_each(|(x, d)| *x += d);

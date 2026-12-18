@@ -4,7 +4,7 @@
 //!   engine tokenize --model m.gguf --prompt "..."  show token ids and their text
 //!   engine tensor   --model m.gguf --name blk.0.attn_q.weight --row 0   print one dequantized row
 //!   engine generate --model m.gguf --prompt "..."  generate text to stdout
-//!   engine bench    --model m.gguf                 memory bandwidth, prefill + decode speed vs. the roofline
+//!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
 //!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
@@ -27,6 +27,7 @@ mod server;
 #[cfg(target_arch = "x86_64")]
 mod simd;
 mod telemetry;
+mod threadpool;
 mod tokenizer;
 
 use std::collections::HashMap;
@@ -90,6 +91,7 @@ fn run() -> Result<()> {
     if let Some(n) = args.get("threads") {
         let n: usize = n.parse().map_err(|_| "--threads must be a number")?;
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+        threadpool::set_threads(n);
     }
 
     #[cfg(feature = "vulkan")]
@@ -139,16 +141,23 @@ fn run() -> Result<()> {
     let model = Model::load(&g)?;
     // serve uses the paged KV pool instead, so don't allocate a single-sequence cache for it.
     let ctx = if args.cmd == "serve" { 1 } else { args.num("ctx", 2048)? };
+    if args.cmd == "serve" && std::env::var("IE_POOL").is_err() {
+        // In the server the spin pool shares the CPU with connection threads, the scheduler and
+        // usually the gateway, and measured erratic (43-175 tok/s, median below rayon's) under an
+        // 8-client load test. Rayon's sleeping workers are the safer default there.
+        threadpool::set_backend(threadpool::Backend::Rayon);
+    }
     let mut state = State::new(&model.cfg, ctx);
     eprintln!(
-        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads | {} kernels",
+        "loaded {} layers, dim {}, vocab {} in {:.0} ms | ctx {} | KV cache {:.0} MiB | {} threads ({:?}) | {} kernels",
         model.cfg.n_layers,
         model.cfg.dim,
         model.cfg.vocab_size,
         t0.elapsed().as_secs_f64() * 1000.0,
         state.ctx,
         state.kv_cache_bytes() as f64 / (1 << 20) as f64,
-        rayon::current_num_threads(),
+        if threadpool::spinning() { threadpool::pool(threadpool::backend() == threadpool::Backend::SpinPinned).threads() } else { rayon::current_num_threads() },
+        threadpool::backend(),
         ops::kernels().name
     );
 
@@ -175,7 +184,14 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
-        "bench" => bench::run(&model, &tok, &mut state, args.num("max-tokens", 64)?),
+        "bench" => bench::run(
+            &model,
+            &tok,
+            &mut state,
+            args.num("max-tokens", 64)?,
+            args.get("profile").is_some_and(|v| v != "0"),
+            args.get("ab"),
+        ),
         "serve" => {
             let kv_dim = model.cfg.n_kv_heads * model.cfg.head_dim;
             let per_block = 2 * model.cfg.n_layers * kv::BLOCK * kv_dim * 4; // K + V, f32

@@ -24,6 +24,7 @@
 - [Threads on a Hybrid CPU](perf/threads.md)
 - [Batched Prefill: From Mat-Vec to Mat-Mat](perf/prefill.md)
 - [K-Quants and a Bigger Model](perf/kquants.md)
+- [Kernel Engineering: Chasing the Roofline](advanced/kernels.md)
 
 # Part III: Serving (Go)
 

@@ -11,6 +11,7 @@ use crate::gguf::DType;
 use std::sync::OnceLock;
 
 use crate::quant::{self, QK_K, QRef, QVec, le16};
+use crate::threadpool::{self, SharedMut};
 #[cfg(target_arch = "x86_64")]
 use crate::simd;
 
@@ -195,7 +196,13 @@ pub struct Kernels {
     quant: Option<[QDot; 4]>,
     /// Batched variants (one row x n tokens) for [Q8_0, Q4_K, Q6_K]; matmul_batch uses them if present.
     batch: Option<[QDotN; 3]>,
+    /// Register-blocked tiles (several rows x several tokens) for [Q8_0, Q4_K, Q6_K]: the spin-pool
+    /// matmuls use them when `blocked()` is on (Kernel Engineering chapter).
+    tiled: Option<[QDotTile; 3]>,
 }
+
+/// `nrows` consecutive weight rows x n tokens -> `out` (nrows x n, row-major).
+pub type QDotTile = fn(&[u8], usize, &QVec, usize, &mut [f32]);
 
 /// One weight row against n tokens: `out[t]` = row . (token t's activations, at element t * cols).
 pub type QDotN = fn(&[u8], &QVec, usize, &mut [f32]);
@@ -209,6 +216,16 @@ impl Kernels {
             DType::Q4_K => Some(q[2]),
             DType::Q6_K => Some(q[3]),
             DType::F32 | DType::F16 | DType::BF16 => None,
+        }
+    }
+
+    fn tiled_for_dtype(&self, dtype: DType) -> Option<QDotTile> {
+        let b = self.tiled?;
+        match dtype {
+            DType::Q8_0 => Some(b[0]),
+            DType::Q4_K => Some(b[1]),
+            DType::Q6_K => Some(b[2]),
+            _ => None,
         }
     }
 
@@ -233,6 +250,12 @@ macro_rules! checked {
         }
         wrapper as QDot
     }};
+    (tile $f:path) => {{
+        fn wrapper(rows: &[u8], nrows: usize, x: &QVec, n: usize, out: &mut [f32]) {
+            unsafe { $f(rows, nrows, x, n, out) }
+        }
+        wrapper as QDotTile
+    }};
     (batch $f:path) => {{
         fn wrapper(row: &[u8], x: &QVec, cols: usize, out: &mut [f32]) {
             unsafe { $f(row, x, cols, out) }
@@ -251,13 +274,14 @@ pub fn kernels() -> &'static Kernels {
             let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
             let vnni = avx2 && is_x86_feature_detected!("avxvnni");
             match forced.as_str() {
-                "float" => return Kernels { name: "float", quant: None, batch: None },
-                "scalar" => return Kernels { name: "scalar", quant: Some(scalar), batch: None },
+                "float" => return Kernels { name: "float", quant: None, batch: None, tiled: None },
+                "scalar" => return Kernels { name: "scalar", quant: Some(scalar), batch: None, tiled: None },
                 "avx2" if avx2 => {
                     return Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                         batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_avx2_b), checked!(tile simd::q4_k_avx2_b), checked!(tile simd::q6_k_avx2_b)]),
                     };
                 }
                 "" | "vnni" if vnni => {
@@ -265,6 +289,7 @@ pub fn kernels() -> &'static Kernels {
                         name: "avx-vnni",
                         quant: Some([checked!(simd::dot_q8_0_vnni), checked!(simd::dot_q4_0_vnni), checked!(simd::dot_q4_k_vnni), checked!(simd::dot_q6_k_vnni)]),
                         batch: Some([checked!(batch simd::dot_q8_0_vnni_n), checked!(batch simd::dot_q4_k_vnni_n), checked!(batch simd::dot_q6_k_vnni_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_vnni_b), checked!(tile simd::q4_k_vnni_b), checked!(tile simd::q6_k_vnni_b)]),
                     };
                 }
                 "" if avx2 => {
@@ -272,6 +297,7 @@ pub fn kernels() -> &'static Kernels {
                         name: "avx2",
                         quant: Some([checked!(simd::dot_q8_0_avx2), checked!(simd::dot_q4_0_avx2), checked!(simd::dot_q4_k_avx2), checked!(simd::dot_q6_k_avx2)]),
                         batch: Some([checked!(batch simd::dot_q8_0_avx2_n), checked!(batch simd::dot_q4_k_avx2_n), checked!(batch simd::dot_q6_k_avx2_n)]),
+                        tiled: Some([checked!(tile simd::q8_0_avx2_b), checked!(tile simd::q4_k_avx2_b), checked!(tile simd::q6_k_avx2_b)]),
                     };
                 }
                 "" => {}
@@ -279,12 +305,47 @@ pub fn kernels() -> &'static Kernels {
             }
         }
         if forced == "float" {
-            return Kernels { name: "float", quant: None, batch: None };
+            return Kernels { name: "float", quant: None, batch: None, tiled: None };
         }
-        Kernels { name: "scalar", quant: Some(scalar), batch: None }
+        Kernels { name: "scalar", quant: Some(scalar), batch: None, tiled: None }
     })
 }
 // ANCHOR_END: kernels
+
+
+// ANCHOR: prof
+/// Opt-in wall-clock breakdown by op (`engine bench --profile 1`). Each timed region adds its
+/// elapsed time to a global counter; everything untimed is "other" (norms, RoPE, residuals, glue).
+/// Timing the *caller's* wall time, not per-thread CPU time, is what answers "where does a token go?".
+pub mod prof {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const MATMUL: usize = 0;
+    pub const ATTENTION: usize = 1;
+    pub const QUANTIZE: usize = 2;
+    pub const NAMES: [&str; 3] = ["matmul", "attention", "quantize"];
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    static NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Starts a timer for one op; it stops when dropped. Costs one atomic load when profiling is off.
+    pub fn time(op: usize) -> Timer {
+        Timer(op, ON.load(Relaxed).then(Instant::now))
+    }
+    pub struct Timer(usize, Option<Instant>);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if let Some(t) = self.1 {
+                NS[self.0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+    /// Read and reset the counters (nanoseconds per op).
+    pub fn take() -> [u64; 3] {
+        std::array::from_fn(|i| NS[i].swap(0, Relaxed))
+    }
+}
+// ANCHOR_END: prof
 
 // ANCHOR: matmul
 /// out = W @ x. One output per weight row; rows are split across CPU threads by rayon.
@@ -294,6 +355,10 @@ pub fn kernels() -> &'static Kernels {
 pub fn matmul(out: &mut [f32], w: &Weight, x: &[f32], xq: &QVec) {
     assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
     assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+    if threadpool::spinning() {
+        return matmul_fused_pool(&mut [(out, w)], x, xq); // the spin pool (Kernel Engineering chapter)
+    }
+    let _t = prof::time(prof::MATMUL);
     let rows = out.par_iter_mut().with_min_len(16).enumerate(); // don't spawn a task per row
     match kernels().for_dtype(w.dtype) {
         Some(dot_q) => {
@@ -316,6 +381,10 @@ pub fn matmul_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
         assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
         assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
     }
+    if threadpool::spinning() {
+        return matmul_fused_pool(jobs, x, xq);
+    }
+    let _t = prof::time(prof::MATMUL);
     let xr = xq.slice(0, x.len());
     jobs.par_iter_mut()
         .flat_map(|(out, w)| {
@@ -349,6 +418,10 @@ pub fn matmul_batch_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QV
         assert_eq!(x.len(), n * w.cols, "matmul_batch: input is not n x cols");
         assert_eq!(out.len(), n * w.rows, "matmul_batch: output is not n x rows");
     }
+    if threadpool::spinning() {
+        return matmul_batch_fused_pool(jobs, x, xq, n);
+    }
+    let _t = prof::time(prof::MATMUL);
     // Compute into row-major (rows x n) buffers so each task owns one contiguous output chunk...
     let ws: Vec<&Weight> = jobs.iter().map(|(_, w)| *w).collect();
     let mut ts: Vec<Vec<f32>> = ws.iter().map(|w| vec![0f32; w.rows * n]).collect();
@@ -382,6 +455,114 @@ pub fn matmul_batch_fused(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QV
 }
 // ANCHOR_END: matmul_batch
 
+
+/// Use the register-blocked batch kernels (several weight rows per call)? On by default;
+/// IE_BLOCKED=0 or `bench --ab kernels` turns them off.
+static BLOCKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn blocked() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match BLOCKED.load(Relaxed) {
+        0 => {
+            let on = std::env::var("IE_BLOCKED").as_deref() != Ok("0");
+            set_blocked(on);
+            on
+        }
+        b => b == 2,
+    }
+}
+
+pub fn set_blocked(on: bool) {
+    BLOCKED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ANCHOR: matmul_pool
+/// Rows per task. Small enough that 20 threads share a 960-row matmul evenly, big enough that the
+/// shared `fetch_add` isn't hammered.
+const ROWS_PER_TASK: usize = 16;
+
+/// `matmul_fused` on the spin pool. Same math, same order per row: bit-identical outputs.
+/// The task space is flat over all jobs: task t is rows [16c, 16c + 16) of whichever job owns t.
+fn matmul_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec) {
+    let _t = prof::time(prof::MATMUL);
+    let k = kernels();
+    let xr = xq.slice(0, x.len());
+    let mut first = 0;
+    let parts: Vec<_> = jobs
+        .iter_mut()
+        .map(|(out, w)| {
+            assert_eq!(x.len(), w.cols, "matmul: input length != weight cols");
+            assert_eq!(out.len(), w.rows, "matmul: output length != weight rows");
+            let p = (SharedMut::new(out), *w, k.for_dtype(w.dtype), first);
+            first += w.rows.div_ceil(ROWS_PER_TASK);
+            p
+        })
+        .collect();
+    threadpool::run(first, &|t| {
+        let (out, w, dot_q, f) = parts.iter().rev().find(|p| p.3 <= t).unwrap();
+        let r0 = (t - f) * ROWS_PER_TASK;
+        let rows = ROWS_PER_TASK.min(w.rows - r0);
+        let o = unsafe { out.slice(r0, rows) }; // task t is the only one writing these rows
+        for (i, o) in o.iter_mut().enumerate() {
+            *o = match dot_q {
+                Some(f) => f(w.row(r0 + i), xr),
+                None => dot_row(w.dtype, w.row(r0 + i), x),
+            };
+        }
+    });
+}
+// ANCHOR_END: matmul_pool
+
+/// `matmul_batch_fused` on the spin pool: identical per-row work, so identical results.
+fn matmul_batch_fused_pool(jobs: &mut [(&mut [f32], &Weight)], x: &[f32], xq: &QVec, n: usize) {
+    let _t = prof::time(prof::MATMUL);
+    let k = kernels();
+    let per_task = (ROWS_PER_TASK / n).max(2); // >= 2: a tile is 2 rows
+    // Tiles only for n >= 2: for one token the per-row kernels measured faster (book: Kernel Engineering).
+    let tiled = |w: &Weight| if blocked() && n > 1 { k.tiled_for_dtype(w.dtype) } else { None };
+    let mut ts: Vec<Vec<f32>> = jobs.iter().map(|(_, w)| vec![0f32; w.rows * n]).collect();
+    let mut first = 0;
+    let parts: Vec<_> = ts
+        .iter_mut()
+        .zip(jobs.iter())
+        .map(|(t, (_, w))| {
+            let dot_n = if n > 1 { k.batch_for_dtype(w.dtype) } else { None };
+            let p = (SharedMut::new(t), *w, k.for_dtype(w.dtype), dot_n, first);
+            first += w.rows.div_ceil(per_task);
+            p
+        })
+        .collect();
+    threadpool::run(first, &|t| {
+        let (buf, w, dot_q, dot_n, f) = parts.iter().rev().find(|p| p.4 <= t).unwrap();
+        let r0 = (t - f) * per_task;
+        let rows = per_task.min(w.rows - r0);
+        let outs = unsafe { buf.slice(r0 * n, rows * n) };
+        if let Some(tile) = tiled(w) {
+            return tile(&w.data[r0 * w.row_bytes..(r0 + rows) * w.row_bytes], rows, xq, n, outs);
+        }
+        for (i, outs) in outs.chunks_mut(n).enumerate() {
+            let row = w.row(r0 + i);
+            if let Some(f) = dot_n {
+                f(row, xq, w.cols, outs);
+                continue;
+            }
+            for (tok, o) in outs.iter_mut().enumerate() {
+                *o = match dot_q {
+                    Some(f) => f(row, xq.slice(tok * w.cols, w.cols)),
+                    None => dot_row(w.dtype, row, &x[tok * w.cols..(tok + 1) * w.cols]),
+                };
+            }
+        }
+    });
+    for ((out, w), t) in jobs.iter_mut().zip(&ts) {
+        for tok in 0..n {
+            for (i, o) in out[tok * w.rows..(tok + 1) * w.rows].iter_mut().enumerate() {
+                *o = t[i * n + tok];
+            }
+        }
+    }
+}
+
 /// RMSNorm (Zhang & Sennrich, 2019): x * w / sqrt(mean(x^2) + eps). LayerNorm without the mean.
 // ANCHOR: rmsnorm
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
@@ -412,6 +593,19 @@ pub fn softmax(x: &mut [f32]) {
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
+
+// ANCHOR: swiglu
+/// gate = silu(gate) * up, elementwise. One `exp` per element: 8192 per layer per token on the
+/// 1.7B model, ~200k per decode step, which is worth spreading across the pool when there are many.
+pub fn swiglu(gate: &mut [f32], up: &[f32]) {
+    let f = |g: &mut [f32], u: &[f32]| g.iter_mut().zip(u).for_each(|(g, u)| *g = silu(*g) * u);
+    const CHUNK: usize = 2048;
+    if gate.len() < 2 * CHUNK {
+        return f(gate, up);
+    }
+    threadpool::for_each_chunk(gate, CHUNK, |i, g| f(g, &up[i * CHUNK..]));
+}
+// ANCHOR_END: swiglu
 
 #[cfg(test)]
 mod tests {
