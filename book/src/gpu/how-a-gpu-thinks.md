@@ -174,7 +174,8 @@ Let's read it together, line by line, because every line matters later.
   32 GB of RAM that the driver lets the GPU use. A discrete card would show two heaps (VRAM and
   system memory).
 - **Memory types 1 and 2 are `DEVICE_LOCAL | HOST_VISIBLE`.** That's the shared-memory situation in
-  one line. `pick_memory_type` will choose type 1.
+  one line. `pick_memory_type` will choose type 1. (Type 2's `HOST_CACHED` matters
+  when the CPU reads a lot *back*, as [the server](../advanced/gpu-batched.md#putting-it-in-the-server) does.)
 - **Queue family 1 is compute-only, with 4 queues.** A *queue* is where you submit work. A
   compute-only family hints at hardware that can run compute work alongside graphics. Our
   prototype prefers a compute-only family when there is one, so it uses family 1 here (see

@@ -467,6 +467,76 @@ tokens, and the last tile did a full tile's work. Now invocations without a toke
 
 Generating text still uses the float mat-vec shaders, so its speed didn't change.
 
+## Putting it in the server
+
+Until now only `gpu-generate` used any of this. The chat app talks to `engine serve`, which ran on the CPU.
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> The obvious move is to run everything on the GPU when there is one. Look at the numbers in this chapter and
+> in [the llama.cpp comparison](vs-llamacpp.md). Why isn't that the best choice on this laptop?
+
+Because each processor wins at something different. The GPU reads prompts about four times faster. But on the
+1.7B the CPU *writes* faster at short context (44 against 36 tok/s), and only the CPU path can serve several
+users at once. So `--gpu 1` splits the work: **the GPU reads the prompt, the CPU writes the answer.**
+Big serving systems do this too, with separate machines, and call it *disaggregated prefill*.
+
+What connects the two is the KV cache. It's all that reading a prompt leaves behind, so handing over a
+conversation means copying its keys and values. The scheduler only needs a small hook:
+
+```rust,ignore
+{{#include ../../../engine/src/scheduler.rs:prefill_hook}}
+```
+
+And the GPU's side of it:
+
+```rust,ignore
+{{#include ../../../engine/src/gpu/serve.rs:gpu_prefill}}
+```
+
+Three details matter:
+
+- **The GPU has room for one sequence, the server has many.** `held` records which tokens the GPU's cache
+  describes. If another user's turn came in between, or the start of the prompt was already cached on the
+  CPU, the missing part is copied in first.
+- **The last prompt token stays on the CPU.** Its output is what we sample the first word from.
+- **The GPU can fail, the server shouldn't.** On an error, the scheduler drops the GPU and reads the rest of the
+  prompt itself. A test breaks a stand-in GPU halfway through and checks the answers don't change.
+
+> [!WARNING]
+> **Common mistake: reading back from the wrong kind of memory**
+>
+> The first version took 1.6 s for a 513-token prompt, when the GPU's own speed predicted about 1 s. The driver
+> offers two kinds of shared memory. We had always taken the first, which the CPU *doesn't cache*. That's
+> fine for writing, but reading it back is very slow. Asking for `HOST_CACHED` memory for the K and V
+> buffers cut it to 1.2 s.
+
+Time until the first word, SmolLM2-1.7B, mean of two runs each, alternating:
+
+| | CPU only | `--gpu 1` | |
+|---|---|---|---|
+| 193-token prompt | 2.5 s | **0.47 s** | 5× |
+| 513-token prompt | 7.1 s | **1.2 s** | 6× |
+| Follow-up question (192 tokens already cached) | 1.15 s | **0.27 s** | 4× |
+| 4 users at once, ~215 tokens each (median) | 8.4 s | **1.4 s** | 6× |
+
+Writing speed is unchanged (25-32 tok/s either way), because the CPU still does it. The cost is memory: a second
+copy of the weights, and a GPU cache of 1.5 GiB for 4096 positions on this model (`--gpu-ctx` sets the number).
+
+> [!TIP]
+> **Try it**
+>
+> ```powershell
+> cargo build --release --features vulkan
+> .\target\release\engine serve --model ..\models\Llama-3.2-3B-Instruct-Q4_K_M.gguf --gpu 1
+> ```
+>
+> Then, in another terminal, from `server/`: `go run . -template llama3`, and open <http://127.0.0.1:8080/>.
+
+What it doesn't do yet: the two processors take turns, so while the GPU reads a chunk (about 0.25 s on this
+model) everyone else's answer pauses. And at long context, where the GPU also *writes* faster, it isn't used for that.
+
 > [!NOTE]
 > **What could be different**
 >

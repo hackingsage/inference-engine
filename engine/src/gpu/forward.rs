@@ -173,12 +173,14 @@ pub struct Opts {
     /// Batched prefill rounds activations to int8 and uses the integer dot product instruction.
     /// Ignored (f32 is used) on a GPU without it.
     pub int8: bool,
+    /// The CPU will copy K and V out (`engine serve --gpu 1`): keep them in memory it reads fast.
+    pub cpu_reads_kv: bool,
 }
 
 impl Opts {
-    pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0, int8: false };
+    pub const CLASSIC: Opts = Opts { splits: 0, kv_f16: false, chunk: 0, int8: false, cpu_reads_kv: false };
     /// The defaults `gpu-generate` uses, picked by `engine gpu-bench` on the author's laptop.
-    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128, int8: true };
+    pub const FAST: Opts = Opts { splits: 16, kv_f16: true, chunk: 128, int8: true, cpu_reads_kv: false };
 }
 
 /// Splits per (token, head) in prefill attention. A chunk already has chunk x n_heads independent
@@ -206,6 +208,8 @@ pub struct GpuModel<'g, 'a> {
     pos: usize,
     rope_cs: usize,
     logits: usize,
+    /// Each layer's K cache buffer; its V cache is the next one.
+    kcs: Vec<usize>,
     /// Batched prefill's input rows ([chunk][dim]) and RoPE table ([chunk][head_dim / 2] pairs).
     px: usize,
     pcs: usize,
@@ -302,13 +306,15 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         let elementwise = |n: usize| [n.div_ceil(64) as u32, 1];
 
         // ANCHOR: record_layer
+        let mut kcs = Vec::new();
         for layer in &model.layers {
             let attn_norm = vector(gpu, &mut bufs, &layer.attn_norm)?;
             let ffn_norm = vector(gpu, &mut bufs, &layer.ffn_norm)?;
             let kc = bufs.len();
-            bufs.push(gpu.buffer(ctx * kv_dim * kv_elem)?); // this layer's K cache: [ctx][kv_dim] f32 (or f16)
-            bufs.push(gpu.buffer(ctx * kv_dim * kv_elem)?); // and V cache
+            bufs.push(gpu.buffer_in(ctx * kv_dim * kv_elem, opts.cpu_reads_kv)?); // this layer's K cache: [ctx][kv_dim] f32 (or f16)
+            bufs.push(gpu.buffer_in(ctx * kv_dim * kv_elem, opts.cpu_reads_kv)?); // and V cache
             let vc = kc + 1;
+            kcs.push(kc);
 
             // ---- attention ----                           wait = "needs the previous step's output"
             steps.push(norm(x, attn_norm, xb));
@@ -514,6 +520,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             pos,
             rope_cs,
             logits,
+            kcs,
             px,
             pcs,
             opts,
@@ -671,6 +678,22 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         Ok(gpu_time)
     }
     // ANCHOR_END: prefill
+
+    /// Put one position's K and V into the cache, as if the GPU had computed them (f32 cache only).
+    pub fn write_kv(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
+        assert!(!self.opts.kv_f16 && pos < self.ctx);
+        let b = self.kcs[layer];
+        self.bufs[b].write_f32_at(pos * k.len(), k);
+        self.bufs[b + 1].write_f32_at(pos * v.len(), v);
+    }
+
+    /// Read K and V from position `pos` on, as many positions as `k` and `v` hold (f32 cache only).
+    pub fn read_kv(&self, layer: usize, pos: usize, k: &mut [f32], v: &mut [f32]) {
+        assert!(!self.opts.kv_f16);
+        let at = pos * self.cfg.n_kv_heads * self.cfg.head_dim;
+        self.bufs[self.kcs[layer]].read_f32_at(at, k);
+        self.bufs[self.kcs[layer] + 1].read_f32_at(at, v);
+    }
 }
 
 impl Drop for GpuModel<'_, '_> {
@@ -1015,7 +1038,7 @@ mod tests {
             // reference grows from ~1e-6 to ~4e-4 (measured), still 50x below the CPU's int8 error.
             // int8 activations round like the CPU's kernels do, so they get the CPU's kind of tolerance.
             for (kv_f16, int8, tol) in [(false, false, 1e-3), (true, false, 3e-3), (true, true, 5e-2)] {
-                let opts = Opts { splits: 8, kv_f16, chunk: 16, int8 };
+                let opts = Opts { splits: 8, kv_f16, chunk: 16, int8, cpu_reads_kv: false };
                 let mut gm = GpuModel::new(&gpu, &model, 256, opts).unwrap();
                 let run = run_gpu(&mut gm, &tok, &ids, 6, true, |_| {}).unwrap();
                 let (ck, _) = check_against_cpu(&model, 256, &run, false);

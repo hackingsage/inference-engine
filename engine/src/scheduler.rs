@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::batch::Item;
 use crate::generate::{GenParams, Sampler, Stats};
+use crate::gguf::Result;
 use crate::json::TokenTable;
 use crate::kv::{BLOCK, PagedKv, chain_hash};
 use crate::model::Model;
@@ -37,6 +38,20 @@ pub struct Config {
     /// so one 2,000-token prompt can't freeze every other user's next token for seconds.
     pub max_batch_tokens: usize,
 }
+
+// ANCHOR: prefill_hook
+/// Something that reads prompts faster than `forward_batch`: the GPU (gpu/serve.rs).
+pub trait Prefill {
+    /// Positions it has room for. Anything beyond is the CPU's job.
+    fn ctx(&self) -> usize;
+    /// Compute K/V for some of `tokens[start..]`, given that `tokens[..start]` are in `kv`, and store
+    /// them in `kv`. Returns how many tokens it did (at least one).
+    fn prefill(&mut self, kv: &mut PagedKv, tokens: &[u32], start: usize, blocks: &[u32]) -> Result<usize>;
+}
+
+/// Fewer waiting prompt tokens than this aren't worth a trip to the GPU.
+const MIN_PREFILL: usize = 32;
+// ANCHOR_END: prefill_hook
 
 struct Seq {
     events: Sender<Event>,
@@ -116,6 +131,13 @@ fn admit(model: &Model, kv: &mut PagedKv, r: Request) -> Admit {
 // ANCHOR_END: admit
 
 impl Seq {
+    /// How many tokens to hand to a `Prefill` with room for `ctx` positions (0 = none). The prompt's last
+    /// token always stays here: `forward_batch` turns it into the logits we sample from.
+    fn offload(&self, ctx: usize) -> usize {
+        let n = (self.tokens.len() - 1).min(ctx).saturating_sub(self.computed);
+        if n < MIN_PREFILL { 0 } else { n }
+    }
+
     /// A block that just became full gets a prefix hash, so later requests can share it.
     fn register_full_blocks(&mut self, kv: &mut PagedKv) {
         while (self.hashes.len() + 1) * BLOCK <= self.computed {
@@ -168,8 +190,8 @@ impl Seq {
 }
 
 // ANCHOR: run
-/// The scheduler loop. Runs until every sender of `rx` is gone.
-pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Request>, cfg: &Config) {
+/// The scheduler loop. Runs until every sender of `rx` is gone. `gpu`: reads long prompts, if present.
+pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Request>, cfg: &Config, mut gpu: Option<&mut dyn Prefill>) {
     let vocab = model.cfg.vocab_size;
     let table = TokenTable::new(tok); // token bytes for JSON-constrained requests, decoded once
     let mut waiting: VecDeque<Request> = VecDeque::new();
@@ -201,9 +223,36 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
             continue;
         }
 
-        // 3. Plan the step: generating sequences first (one token each, so nobody's output stalls),
-        //    then prompt chunks fill whatever is left of the token budget.
-        let mut order: Vec<usize> = (0..running.len()).collect();
+        // 3. With a GPU: it reads one chunk of one prompt (the one closest to done) per step. The
+        //    sequences it still has work for sit out the CPU's part of the step.
+        let t_step = Instant::now();
+        let mut step_tokens = 0;
+        let mut failed = false;
+        if let Some(g) = gpu.as_deref_mut() {
+            let ctx = g.ctx();
+            if let Some(s) = running.iter_mut().filter(|s| s.offload(ctx) > 0).min_by_key(|s| s.offload(ctx)) {
+                let end = s.computed + s.offload(ctx);
+                match g.prefill(kv, &s.tokens[..end], s.computed, &s.blocks) {
+                    Ok(n) => {
+                        s.computed += n;
+                        s.register_full_blocks(kv);
+                        step_tokens += n;
+                    }
+                    Err(e) => {
+                        eprintln!("GPU prefill failed, continuing on the CPU: {e}");
+                        failed = true;
+                    }
+                }
+            }
+        }
+        if failed {
+            gpu = None;
+        }
+        let gpu_ctx = gpu.as_ref().map_or(0, |g| g.ctx());
+
+        // 4. Plan the CPU's step: generating sequences first (one token each, so nobody's output
+        //    stalls), then prompt chunks fill whatever is left of the token budget.
+        let mut order: Vec<usize> = (0..running.len()).filter(|&i| running[i].offload(gpu_ctx) == 0).collect();
         order.sort_by_key(|&i| running[i].tokens.len() - running[i].computed);
         let mut budget = cfg.max_batch_tokens;
         let mut plan = Vec::new();
@@ -216,7 +265,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
             plan.push((i, k));
         }
 
-        // 4. One forward pass for everyone.
+        // 5. One forward pass for everyone.
         let items: Vec<Item> = plan
             .iter()
             .map(|&(i, k)| {
@@ -229,10 +278,9 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
                 }
             })
             .collect();
-        let t_step = Instant::now();
-        let mut logits = model.forward_batch(kv, &items);
+        let mut logits = if items.is_empty() { Vec::new() } else { model.forward_batch(kv, &items) };
 
-        // 5. Sample, stream, retire.
+        // 6. Sample, stream, retire.
         let mut rows = logits.chunks_exact_mut(vocab);
         let mut finished = Vec::new();
         for &(i, k) in &plan {
@@ -251,7 +299,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
         for (i, reason) in finished {
             running.swap_remove(i).finish(kv, reason);
         }
-        let step_tokens = plan.iter().map(|&(_, k)| k).sum();
+        step_tokens += plan.iter().map(|&(_, k)| k).sum::<usize>();
         crate::telemetry::record_step(running.len(), waiting.len(), kv.n_blocks, kv.available(), step_tokens, t_step.elapsed());
     }
 }
@@ -265,8 +313,33 @@ mod tests {
     use crate::model::State;
     use std::sync::mpsc;
 
+    /// A `Prefill` that works on the CPU, 48 tokens at a time, and breaks down after `left` calls:
+    /// tests the scheduler's side of `--gpu 1` without a GPU.
+    struct FakeGpu<'m, 'a> {
+        model: &'m Model<'a>,
+        left: usize,
+        tokens: usize,
+    }
+    impl Prefill for FakeGpu<'_, '_> {
+        fn ctx(&self) -> usize {
+            64
+        }
+        fn prefill(&mut self, kv: &mut PagedKv, tokens: &[u32], start: usize, blocks: &[u32]) -> Result<usize> {
+            assert!(tokens.len() <= 64);
+            if self.left == 0 {
+                return Err("out of order".into());
+            }
+            self.left -= 1;
+            let n = (tokens.len() - start).min(48);
+            self.model.forward_batch(kv, &[Item { tokens: &tokens[start..start + n], start, blocks, logits: false }]);
+            self.tokens += n;
+            Ok(n)
+        }
+    }
+
     /// Greedy outputs of 4 concurrent requests (sharing every forward pass) must equal running each
-    /// alone through Part I's generate(). Also checks prefix sharing between identical prompts.
+    /// alone through Part I's generate(). Also checks prefix sharing between identical prompts, and that
+    /// nothing changes when a `Prefill` reads the long prompts, or fails halfway.
     #[test]
     fn concurrent_greedy_matches_sequential() {
         let path = std::path::Path::new("../models/smollm2-360m-instruct-q8_0.gguf");
@@ -296,30 +369,34 @@ mod tests {
             .collect();
 
         let kv_dim = model.cfg.n_kv_heads * model.cfg.head_dim;
-        let mut kv = PagedKv::new(64, model.cfg.n_layers, kv_dim);
-        let (tx, rx) = mpsc::channel();
-        let outs: Vec<_> = prompts
-            .iter()
-            .map(|p| {
-                let (etx, erx) = mpsc::channel();
-                tx.send(Request { prompt: tok.encode(p), params: params.clone(), events: etx }).unwrap();
-                erx
-            })
-            .collect();
-        drop(tx);
-        run(&model, &tok, &mut kv, rx, &Config { max_seqs: 4, max_batch_tokens: 64 });
+        for left in [None, Some(99), Some(1)] {
+            let mut fake = FakeGpu { model: &model, left: left.unwrap_or(0), tokens: 0 };
+            let mut kv = PagedKv::new(64, model.cfg.n_layers, kv_dim);
+            let (tx, rx) = mpsc::channel();
+            let outs: Vec<_> = prompts
+                .iter()
+                .map(|p| {
+                    let (etx, erx) = mpsc::channel();
+                    tx.send(Request { prompt: tok.encode(p), params: params.clone(), events: etx }).unwrap();
+                    erx
+                })
+                .collect();
+            drop(tx);
+            run(&model, &tok, &mut kv, rx, &Config { max_seqs: 4, max_batch_tokens: 64 }, left.map(|_| &mut fake as &mut dyn Prefill));
+            assert_eq!(fake.tokens > 0, left.is_some());
 
-        for (i, erx) in outs.into_iter().enumerate() {
-            let (mut text, mut cached) = (String::new(), 0);
-            for ev in erx.try_iter() {
-                match ev {
-                    Event::Text(t) => text.push_str(&t),
-                    Event::Done(s) => cached = s.cached_tokens,
-                    Event::Error(e) => panic!("{e}"),
+            for (i, erx) in outs.into_iter().enumerate() {
+                let (mut text, mut cached) = (String::new(), 0);
+                for ev in erx.try_iter() {
+                    match ev {
+                        Event::Text(t) => text.push_str(&t),
+                        Event::Done(s) => cached = s.cached_tokens,
+                        Event::Error(e) => panic!("{e}"),
+                    }
                 }
+                assert_eq!(text, want[i], "request {i}");
+                eprintln!("request {i}: cached {cached} | {text:?}");
             }
-            assert_eq!(text, want[i], "request {i}");
-            eprintln!("request {i}: cached {cached} | {text:?}");
         }
     }
 }

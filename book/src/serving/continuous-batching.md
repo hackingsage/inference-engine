@@ -50,7 +50,10 @@ work. Our scheduler is one loop:
 {{#include ../../../engine/src/scheduler.rs:run}}
 ```
 
-Read step 3 carefully: it's the key idea. A sequence is just a list of tokens plus `computed`, the
+Skip step 3 for now: it lets a GPU read long prompts, and [Part V](../advanced/gpu-batched.md#putting-it-in-the-server)
+explains it. Without a GPU it does nothing.
+
+Read step 4 carefully: it's the key idea. A sequence is just a list of tokens plus `computed`, the
 number that already have K/V in the cache. Each step computes the *rest*:
 
 - a user who's generating has exactly **one** new token (the one just sampled),

@@ -44,6 +44,7 @@ mdbook serve book --open
 | Speculative decoding | `--draft` / `--spec-k`: output identical to greedy (tested); on this CPU it's *slower* (18.9 vs 21.5 tok/s), because verifying k tokens costs ~k steps here; see the book for where it wins |
 | Constrained decoding | `--json true` / `response_format: json_object`: a JSON pushdown automaton masks invalid tokens (~1 ms/step); malformed agent replies on 1.7B: 17 -> 0 |
 | GPU (Vulkan, `--features vulkan`) | whole forward pass on the Intel Arc iGPU (`engine gpu-generate`), generation logits within ~5e-6 of an exact f32 CPU reference; reads prompts ~4x faster than the CPU using int8 and the integer dot product instruction |
+| GPU in the server (`engine serve --gpu 1`) | the GPU reads prompts, the CPU writes answers; 1.7B time to first word: 513-token prompt 7.1 s -> 1.2 s, 4 users at once 8.4 s -> 1.4 s |
 | Agent | On 1.7B: solves calculator tasks by using the tool (2/3 in a spot check); prefix caching reuses ~90% of the KV cache per step |
 
 ## About
@@ -83,6 +84,7 @@ cargo build --release
 
 # 3. Run the stack (three terminals)
 ./target/release/engine serve --model ../models/smollm2-360m-instruct-q8_0.gguf      # terminal 1
+# Vulkan GPU? Build with `--features vulkan` and add `--gpu 1` to the line above (Llama-family models only)
 cd ../server; go run . -model smollm2-360m                                            # terminal 2
 cd ..; python -m agent "What is 17.5% of 2480?"                                       # terminal 3
 

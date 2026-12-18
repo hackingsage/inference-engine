@@ -22,7 +22,7 @@ use crate::generate::GenParams;
 use crate::gguf::Result;
 use crate::kv::PagedKv;
 use crate::model::Model;
-use crate::scheduler::{self, Event};
+use crate::scheduler::{self, Event, Prefill};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Deserialize)]
@@ -56,7 +56,7 @@ fn default_top_p() -> f32 {
 const MAX_REQUEST_BYTES: u64 = 4 << 20;
 
 // ANCHOR: serve
-pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: &scheduler::Config) -> Result<()> {
+pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: &scheduler::Config, gpu: Option<&mut dyn Prefill>) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     eprintln!(
         "engine listening on {addr} | up to {} sequences per batch, {} tokens per step | KV pool {} tokens ({:.0} MiB)",
@@ -69,20 +69,23 @@ pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: 
     // Scoped threads may borrow `model` and `tok` from this stack frame: the scope guarantees they
     // finish before serve() returns, so no Arc or 'static lifetimes are needed.
     std::thread::scope(|scope| {
-        scope.spawn(move || scheduler::run(model, tok, kv, rx, cfg));
-        for conn in listener.incoming() {
-            match conn {
-                Ok(c) => {
-                    let tx = tx.clone();
-                    scope.spawn(move || {
-                        if let Err(e) = handle(c, tok, model.cfg.max_ctx, tx) {
-                            eprintln!("request failed: {e}");
-                        }
-                    });
+        scope.spawn(move || {
+            for conn in listener.incoming() {
+                match conn {
+                    Ok(c) => {
+                        let tx = tx.clone();
+                        scope.spawn(move || {
+                            if let Err(e) = handle(c, tok, model.cfg.max_ctx, tx) {
+                                eprintln!("request failed: {e}");
+                            }
+                        });
+                    }
+                    Err(e) => eprintln!("accept: {e}"),
                 }
-                Err(e) => eprintln!("accept: {e}"),
             }
-        }
+        });
+        // The scheduler stays on this thread: a GPU's mapped memory can't move to another one.
+        scheduler::run(model, tok, kv, rx, cfg, gpu);
     });
     Ok(())
 }

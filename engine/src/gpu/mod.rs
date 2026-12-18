@@ -11,9 +11,11 @@
 mod bench;
 mod cmd;
 mod forward;
+mod serve;
 pub use bench::bench;
 pub use cmd::{info, test};
 pub use forward::{Opts, generate};
+pub use serve::GpuPrefill;
 
 use std::time::{Duration, Instant};
 
@@ -279,6 +281,12 @@ impl Gpu {
     // ANCHOR: memory_type
     /// Allocate a buffer that both the GPU and the CPU can access (see `pick_memory_type`).
     pub fn buffer(&self, size: usize) -> Result<Buffer<'_>> {
+        self.buffer_in(size, false)
+    }
+
+    /// `cpu_reads`: prefer memory the CPU caches. Copying K and V out of uncached memory cost
+    /// ~110 ms per 128-token chunk on the 1.7B model, nearly half as long as computing them.
+    pub fn buffer_in(&self, size: usize, cpu_reads: bool) -> Result<Buffer<'_>> {
         let d = &self.device;
         let info = vk::BufferCreateInfo::default()
             .size(size.max(4) as u64)
@@ -289,7 +297,9 @@ impl Gpu {
             let buf = d.create_buffer(&info, None)?;
             let req = d.get_buffer_memory_requirements(buf);
             let types: Vec<_> = self.mem_props.memory_types_as_slice().iter().map(|t| t.property_flags).collect();
-            let Some(ty) = pick_memory_type(&types, req.memory_type_bits) else {
+            let cached: u32 = (0..types.len()).filter(|&i| types[i].contains(vk::MemoryPropertyFlags::HOST_CACHED)).map(|i| 1 << i).sum();
+            let fast = if cpu_reads { pick_memory_type(&types, req.memory_type_bits & cached) } else { None };
+            let Some(ty) = fast.or_else(|| pick_memory_type(&types, req.memory_type_bits)) else {
                 d.destroy_buffer(buf, None);
                 return Err("no host-visible, host-coherent memory type".into());
             };
@@ -405,6 +415,20 @@ impl Buffer<'_> {
     pub fn write_f32(&mut self, data: &[f32]) {
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.write(&bytes);
+    }
+
+    /// Copy f32s in, starting at element `at`. Same rule as `write`: only while the GPU is idle.
+    fn write_f32_at(&mut self, at: usize, data: &[f32]) {
+        assert!((at + data.len()) * 4 <= self.size);
+        // SAFETY: in bounds (checked above); otherwise as in `write`.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), self.ptr.add(at * 4), data.len() * 4) };
+    }
+
+    /// Copy f32s out, starting at element `at`.
+    fn read_f32_at(&self, at: usize, out: &mut [f32]) {
+        assert!((at + out.len()) * 4 <= self.size);
+        // SAFETY: in bounds (checked above); otherwise as in `read_f32`.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(at * 4), out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
     }
 
     /// Read `n` f32s from the start of the buffer (after a `Gpu::run` has completed).

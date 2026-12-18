@@ -7,7 +7,7 @@
 //!   engine logits   --model m.gguf --prompt "..." [--top 10]   most likely next tokens: id, log-probability
 //!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
-//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090]
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090 --gpu 1 (GPU reads prompts)]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
 //! Common options: --json true (constrain output to one JSON object)  --draft small.gguf --spec-k 4 (speculative)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
@@ -107,6 +107,7 @@ fn run() -> Result<()> {
                 kv_f16: args.num("kv-f16", d.kv_f16 as u8)? != 0,
                 chunk: args.num("chunk", d.chunk)?,
                 int8: args.num("int8", d.int8 as u8)? != 0,
+                ..d
             };
             return gpu::generate(
                 Path::new(args.req("model")?),
@@ -250,7 +251,23 @@ fn run() -> Result<()> {
                 telemetry::serve_http(a)?;
             }
             telemetry::init_exporter("engine");
-            server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg)
+            let use_gpu = args.get("gpu").is_some_and(|v| v != "0");
+            #[cfg(not(feature = "vulkan"))]
+            if use_gpu {
+                return Err("--gpu needs an engine built with: cargo build --release --features vulkan".into());
+            }
+            #[cfg(feature = "vulkan")]
+            let device = if use_gpu { Some(gpu::Gpu::new()?) } else { None };
+            #[cfg(feature = "vulkan")]
+            let mut prefill = match &device {
+                Some(d) => Some(gpu::GpuPrefill::new(d, &model, args.num("gpu-ctx", 4096)?)?),
+                None => None,
+            };
+            #[cfg(feature = "vulkan")]
+            let gpu = prefill.as_mut().map(|p| p as &mut dyn scheduler::Prefill);
+            #[cfg(not(feature = "vulkan"))]
+            let gpu = None;
+            server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg, gpu)
         }
         other => Err(format!("unknown command '{other}' (try: engine help)").into()),
     }

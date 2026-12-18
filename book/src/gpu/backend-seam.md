@@ -166,7 +166,8 @@ shape as the first, and no trait joining them:
 ```
 
 `GpuModel::forward(token, pos) -> Result<(logits, timing)>` mirrors `Model::forward(state, token,
-pos) -> logits`. The only callers are `gpu-generate` and the tests. We stopped there on purpose:
+pos) -> logits`. When this was written, the only callers were `gpu-generate` and the tests.
+(The server came later, [through a much narrower hook](../advanced/gpu-batched.md#putting-it-in-the-server).) We stopped there on purpose:
 
 - **Two implementations aren't enough to know the right abstraction.** With one CPU backend and one
   GPU backend that does a third of what the CPU does, any trait we wrote today would be shaped by
@@ -175,7 +176,7 @@ pos) -> logits`. The only callers are `gpu-generate` and the tests. We stopped t
   far more about the right trait than thinking harder would.)
 - **The CPU code would pay for it.** `model.rs` is the most-read file in this book. Threading a
   generic backend parameter through `generate`, `bench`, the scheduler and the server would make
-  every one of them harder to read, today, for a GPU path that only `gpu-generate` uses.
+  every one of them harder to read, today, for a GPU path that only `gpu-generate` used.
 - **A wrong abstraction is more expensive than duplication.** The duplication here is small: the
   sequence of steps in `GpuModel::new` repeats the structure of `forward()`, about 40 lines. If the
   trait turns out wrong, every backend has to be bent to fit it. If the duplication turns out wrong,
