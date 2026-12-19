@@ -65,7 +65,11 @@ drafted the documentation under Arul's direction.
 Run the engine and the gateway (below), then open **http://127.0.0.1:8080/**: a ChatGPT-style chat that
 streams answers, keeps your conversations, remembers facts about you across chats (grounded so it can't
 invent them), summarizes long chats to fit the context window, and uses a calculator and a clock when
-needed. All local. How it works: [Making It Feel Like ChatGPT](https://hackingsage.github.io/inference-engine/advanced/chat-app.html).
+needed. All local.
+
+![The chat app](book/src/advanced/chat-app.png)
+
+How it works: [Making It Feel Like ChatGPT](https://hackingsage.github.io/inference-engine/advanced/chat-app.html).
 
 ## Quick start
 
@@ -108,6 +112,7 @@ python -m agent "Count the words in: hello big world" --mcp "python agent/exampl
 ```powershell
 cd engine; cargo test --release                       # kernels, f16, tokenizer rules, sampler
 cd server; go test -race ./...                        # gateway against a fake engine
+node --test server/webtest/markdown.test.mjs          # the chat page's Markdown renderer (needs Node 20+, no packages)
 python -m unittest discover -s agent/tests -t .       # tools sandbox, loop, tracing, evals, MCP (fake LLM)
 python engine/tests/check_tokenizer.py models/smollm2-360m-instruct-q8_0.gguf models/tokenizer.json   # diff vs Hugging Face
 python engine/tests/check_quants.py models/smollm2-1.7b-instruct-q4_k_m.gguf   # dequant vs llama.cpp's gguf-py

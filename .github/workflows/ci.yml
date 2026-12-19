@@ -63,6 +63,7 @@ jobs:
           cache: false # standard library only: no go.sum, nothing to cache
       - run: go vet ./...
       - run: go test -race ./... # -race needs cgo; ubuntu runners ship gcc (includes ./cmd/router)
+      - run: node --test webtest/markdown.test.mjs # the chat page's renderer; runners ship Node
 
   deploy:
     name: Images and manifests

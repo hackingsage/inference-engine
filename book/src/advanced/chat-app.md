@@ -153,6 +153,8 @@ The second wording won, and it's what the code uses. (Both runs happened while t
 
 ## Streaming into a page, safely
 
+![The chat app: saved conversations on the left, suggestions and the message box on the right](chat-app.png)
+
 The UI (`server/web/`, plain JavaScript, compiled into the gateway binary with `go:embed`) reads the
 reply as Server-Sent Events from `POST /api/conversations/{id}/messages`:
 
@@ -164,13 +166,31 @@ reply as Server-Sent Events from `POST /api/conversations/{id}/messages`:
 > **Common mistake: rendering model output as HTML**
 >
 > The model's text is untrusted. If it writes `<img src=x onerror=alert(1)>` and you put it in
-> `innerHTML`, that's cross-site scripting in your own app. `app.js` escapes *every* character first, then
-> turns a small Markdown subset (code blocks, bold, lists, `https` links only) into HTML. The order matters:
+> `innerHTML`, that's cross-site scripting in your own app. `markdown.js` escapes *every* character first, then
+> turns a small Markdown subset (code, lists, tables, bold, web links only) into HTML. The order matters:
 > escape, then format. Never the other way round.
 
 Pressing **Stop** aborts the `fetch`. The gateway sees its request context cancelled, stops the engine
 (cancellation propagates all the way down, as in [Streaming](../serving/streaming.md)), and still saves
 the partial answer, because the user saw it and it's now part of the conversation.
+
+The renderer is the part most worth testing, so it has its own file and its own test:
+`node --test server/webtest/markdown.test.mjs`. One test feeds it hostile text. Another renders *every prefix*
+of an answer, because while streaming that's exactly what it gets: half a table, an unclosed code block.
+
+### What makes a slow model pleasant to use
+
+A local model can take seconds to answer. The page can't fix that, but it can be honest about it and never
+make it worse:
+
+- **Say what's happening.** The light at the top shows whether the engine is running. Under each answer, a strip
+  compares the wait for the first word with the time spent writing. If you did
+  [Putting it in the server](gpu-batched.md#putting-it-in-the-server), you can watch the GPU shrink the first part.
+- **Don't fight the reader.** New text scrolls into view only while you're at the bottom. Scroll up to read, and
+  it stays put and offers *Jump to latest*.
+- **Never lose what someone typed.** If the message didn't reach the server, it goes back into the box. If it
+  did but the answer failed, it's saved, and *Try again* repeats it. Those are different failures, and the
+  code tracks which one happened (`accepted` in `app.js`).
 
 ## Exercises
 

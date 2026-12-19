@@ -3,48 +3,62 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Local Chat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23113a40'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23f2b01e'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="app">
     <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <p class="brand">Local Chat</p>
       <button class="new-chat" id="newChat" type="button">New chat</button>
-      <nav>
-        <ul class="conv-list" id="convList"></ul>
-      </nav>
+      <nav id="convList" aria-label="Saved conversations"></nav>
       <div class="sidebar-foot">
-        <button class="link-btn" id="openMemory" type="button">What I remember about you</button>
-        <button class="link-btn" id="openSettings" type="button">Settings</button>
+        <button id="openMemory" type="button">What I remember about you</button>
+        <button id="openSettings" type="button">Settings</button>
       </div>
     </aside>
+    <button class="scrim" id="scrim" type="button" aria-label="Close the conversation list"></button>
 
     <main class="main">
       <header class="topbar">
-        <button class="icon-btn menu" id="toggleSidebar" type="button" aria-label="Show conversations" aria-controls="sidebar">☰</button>
+        <button class="menu" id="toggleSidebar" type="button" aria-label="Show conversations" aria-controls="sidebar" aria-expanded="false">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h9"/></svg>
+        </button>
         <h1 id="convTitle">New chat</h1>
+        <p class="engine" id="engine" role="status" data-state="checking"><span class="lamp"></span><span id="engineText">Checking the engine</span></p>
       </header>
 
-      <section class="thread" id="thread" aria-live="polite" aria-busy="false">
+      <section class="thread" id="thread" aria-live="polite" aria-busy="false" aria-label="Conversation" tabindex="0">
         <div class="empty" id="empty">
-          <p class="empty-title">Ask anything.</p>
-          <p>This assistant runs entirely on your computer, on the inference engine in this repository. It remembers your conversations and a few facts about you, and it can use a calculator and a clock.</p>
+          <h2>Everything here runs on this computer.</h2>
+          <p>Nothing you type leaves it. Ask a question, or start with one of these:</p>
+          <ul class="starters" id="starters">
+            <li><button type="button">What is 17.5% of 2,480?</button><span>uses the calculator</span></li>
+            <li><button type="button">What day of the week is it today?</button><span>uses the clock</span></li>
+            <li><button type="button">Explain how a KV cache works, in five sentences.</button><span>just the model</span></li>
+            <li><button type="button">I'm learning Rust and I like short answers.</button><span>remembered for next time</span></li>
+          </ul>
         </div>
       </section>
 
-      <form class="composer" id="composer">
-        <label for="input" class="visually-hidden">Message</label>
-        <textarea id="input" rows="1" placeholder="Message the assistant" autocomplete="off"></textarea>
-        <button type="submit" id="send" class="send">Send</button>
-        <button type="button" id="stop" class="stop" hidden>Stop</button>
-      </form>
-      <p class="hint">Enter to send, Shift+Enter for a new line. Answers come from a small local model and can be wrong.</p>
+      <div class="dock">
+        <button class="jump" id="jump" type="button" hidden>Jump to latest</button>
+        <form class="composer" id="composer">
+          <label for="input" class="visually-hidden">Message</label>
+          <textarea id="input" rows="1" maxlength="20000" placeholder="Write a message" autocomplete="off"></textarea>
+          <button type="submit" id="send" class="btn" disabled>Send</button>
+          <button type="button" id="stop" class="btn stop" hidden>Stop</button>
+        </form>
+        <p class="hint"><span class="keys">Enter sends, Shift+Enter adds a line, Esc stops. </span>Small local models make mistakes, so check anything important.</p>
+      </div>
     </main>
   </div>
 
   <dialog id="memoryDialog" aria-labelledby="memoryTitle">
     <h2 id="memoryTitle">What I remember about you</h2>
-    <p class="muted">Facts picked up from your messages. They're added to every new conversation. Remove anything you don't want remembered.</p>
+    <p class="muted">Facts picked up from your messages. Every new answer can use them, and they're stored only on this computer.</p>
     <ul class="memory-list" id="memoryList"></ul>
     <form method="dialog"><button class="btn">Close</button></form>
   </dialog>
@@ -52,18 +66,27 @@
   <dialog id="settingsDialog" aria-labelledby="settingsTitle">
     <h2 id="settingsTitle">Settings</h2>
     <form method="dialog" class="settings">
-      <label><input type="checkbox" id="setTools" checked> Let the assistant use tools (calculator, clock)</label>
-      <label><input type="checkbox" id="setMemory" checked> Remember facts about me across conversations</label>
-      <label for="setTemp">Creativity <span id="tempValue">0.7</span></label>
-      <input type="range" id="setTemp" min="0" max="1.5" step="0.1" value="0.7">
-      <label for="setSystem">Custom instructions for new chats</label>
-      <textarea id="setSystem" rows="4" maxlength="4000" placeholder="For example: answer briefly, I'm a Rust developer."></textarea>
-      <label for="setKey">API key (only if the server was started with -api-keys)</label>
-      <input type="password" id="setKey" autocomplete="off">
-      <button class="btn">Done</button>
+      <label class="check"><input type="checkbox" id="setTools"><span>Use tools<small>A calculator and a clock, when a question needs them</small></span></label>
+      <label class="check"><input type="checkbox" id="setMemory"><span>Remember facts about me<small>Used in later conversations</small></span></label>
+      <div class="field">
+        <label for="setTemp">Creativity <output id="tempValue" for="setTemp">0.7</output></label>
+        <input type="range" id="setTemp" min="0" max="1.5" step="0.1">
+        <div class="ends" aria-hidden="true"><span>Predictable</span><span>Surprising</span></div>
+      </div>
+      <div class="field">
+        <label for="setSystem">Instructions for new chats</label>
+        <textarea id="setSystem" rows="4" maxlength="4000" placeholder="For example: answer briefly, I'm a Rust developer."></textarea>
+      </div>
+      <div class="field">
+        <label for="setKey">API key</label>
+        <input type="password" id="setKey" autocomplete="off" aria-describedby="keyHelp">
+        <small id="keyHelp">Only needed if the server was started with -api-keys.</small>
+      </div>
+      <button class="btn">Save</button>
     </form>
   </dialog>
 
+  <script src="markdown.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

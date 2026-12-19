@@ -58,7 +58,7 @@ different from what you run locally, a green CI would tell you nothing about you
 | Job | Commands | Notes |
 |---|---|---|
 | Rust | `cargo build --release`, `cargo test --release`, `cargo test --release --features vulkan`, `cargo fmt --check` (non-blocking) | Ubuntu + Windows |
-| Go | `go vet ./...`, `go test -race ./...` | `-race` needs cgo and a C compiler; Ubuntu runners have gcc |
+| Go | `go vet ./...`, `go test -race ./...`, `node --test` for the chat page's renderer | `-race` needs cgo and a C compiler; Ubuntu runners have gcc |
 | Python | `python -m unittest discover -s agent/tests -t . -v` | 3.11 and 3.13 |
 | Book | `python book/check_links.py`, `mdbook build book` | mdbook 0.5.4 + mdbook-mermaid 0.17.1 |
 
