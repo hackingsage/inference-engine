@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -182,4 +184,51 @@ func TestMemoryFactsMustBeGrounded(t *testing.T) {
 	if grounded("The user is a nurse", "What do you know about me?") {
 		t.Error("a question can't ground a fact")
 	}
+}
+
+// Deleting a chat stops its running answer, whose handler then saves what was written so far.
+func TestSaveDoesNotBringBackADeletedChat(t *testing.T) {
+	s, _ := newChatServer(t, 4096)
+	c, err := s.store.Create("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.Save(c); err != nil {
+		t.Fatalf("saving an existing chat: %v", err)
+	}
+	if err := s.store.Delete(c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.Save(c); !errors.Is(err, errNotFound) {
+		t.Fatalf("saving a deleted chat: got %v, want errNotFound", err)
+	}
+	if list, _ := s.store.List(); len(list) != 0 {
+		t.Fatalf("the deleted chat is back: %+v", list)
+	}
+}
+
+// The page takes the response's start as "your message is saved", so it can't wait for the first word.
+func TestReplyStartsBeforeTheEngineAnswers(t *testing.T) {
+	s, _ := newChatServer(t, 4096)
+	silent, err := net.Listen("tcp", "127.0.0.1:0") // accepts connections (in its backlog), never replies
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	s.engine = &EngineClient{Addr: silent.Addr().String()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/conversations/{id}/messages", s.handleSendMessage)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, _ := s.store.Create("")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/api/conversations/"+c.ID+"/messages",
+		strings.NewReader(`{"content":"hello","tools":false,"memory":false}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no response while the engine is thinking: %v", err)
+	}
+	resp.Body.Close()
 }

@@ -112,12 +112,16 @@ func (s *ChatStore) Get(id string) (*Conversation, error) {
 	return &c, json.Unmarshal(b, &c)
 }
 
+// Save updates an existing conversation. A deleted one stays deleted: errNotFound.
 func (s *ChatStore) Save(c *Conversation) error {
 	if !convID.MatchString(c.ID) {
 		return errNotFound
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, err := os.Stat(s.path(c.ID)); errors.Is(err, os.ErrNotExist) {
+		return errNotFound
+	}
 	c.Updated = time.Now()
 	return writeJSON(s.path(c.ID), c)
 }
@@ -125,7 +129,9 @@ func (s *ChatStore) Save(c *Conversation) error {
 func (s *ChatStore) Create(system string) (*Conversation, error) {
 	now := time.Now()
 	c := &Conversation{ID: newChatID(), Title: "New chat", Created: now, Updated: now, System: system, Messages: []ChatMessage{}}
-	return c, s.Save(c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return c, writeJSON(s.path(c.ID), c)
 }
 
 func (s *ChatStore) Delete(id string) error {

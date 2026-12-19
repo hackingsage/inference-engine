@@ -385,6 +385,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	rc := http.NewResponseController(w)
+	rc.Flush() // send the headers now: they tell the page that the message is saved
 	send := func(v map[string]any) {
 		b, _ := json.Marshal(v)
 		fmt.Fprintf(w, "data: %s\n\n", b)
@@ -441,7 +442,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	// Save even a stopped answer: what the user saw is part of the conversation now.
 	if answer.Len() > 0 || tool != nil {
 		c.Messages = append(c.Messages, ChatMessage{Role: "assistant", Content: answer.String(), Created: time.Now(), Tool: tool, Stopped: stopped})
-		if err := s.store.Save(c); err != nil {
+		if err := s.store.Save(c); err != nil && !errors.Is(err, errNotFound) { // not found: deleted meanwhile
 			slog.Error("saving reply", "err", err)
 		}
 	}

@@ -208,7 +208,9 @@ async function openConversation(id) {
 }
 
 // ---------------------------------------------------------------- sending + streaming
-async function send({ regenerate = false, content = $("input").value.trim() } = {}) {
+// `starter`: the text of a suggested question. Without it, the message is what's in the box.
+async function send({ regenerate = false, starter = "" } = {}) {
+  const content = starter || $("input").value.trim();
   if (state.abort || (!regenerate && !content)) return;
   const abort = (state.abort = new AbortController());
   showBusy(true);
@@ -220,7 +222,7 @@ async function send({ regenerate = false, content = $("input").value.trim() } = 
   } else {
     asked = messageEl("user");
     asked.querySelector(".body").textContent = content;
-    $("input").value = ""; onInput();
+    if (!starter) { $("input").value = ""; onInput(); }
   }
   thread.querySelectorAll(".unsent, .again, .timing").forEach((b) => b.remove()); // only the last answer has these
   const el = messageEl("assistant");
@@ -284,7 +286,8 @@ async function send({ regenerate = false, content = $("input").value.trim() } = 
       body.innerHTML = "";
       el.classList.add("unsent");
       addActions(el, { error: `Your message wasn't sent. ${e.message}`, regenerate: false });
-      if (!$("input").value) { $("input").value = content; onInput(); }
+      $("input").value = [content, $("input").value].filter(Boolean).join("\n\n"); // keep what was typed since
+      onInput();
     }
     checkEngine();
   } finally {
@@ -373,12 +376,13 @@ $("openMemory").onclick = openMemory;
 $("openSettings").onclick = openSettings;
 $("toggleSidebar").onclick = () => showSidebar(true);
 $("scrim").onclick = () => showSidebar(false);
-$("starters").addEventListener("click", (e) => { if (e.target.matches("button")) send({ content: e.target.textContent }); });
+$("starters").addEventListener("click", (e) => { if (e.target.matches("button")) send({ starter: e.target.textContent }); });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || document.querySelector("dialog[open]")) return; // Esc closes a dialog by itself
   if ($("sidebar").classList.contains("open")) showSidebar(false);
   else state.abort?.abort();
 });
+window.addEventListener("focus", checkEngine); // it may have stopped while nobody was looking
 window.addEventListener("hashchange", () => openConversation(location.hash.slice(1)));
 
 async function start() {

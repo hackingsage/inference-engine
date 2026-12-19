@@ -32,8 +32,8 @@
 
       <section class="thread" id="thread" aria-live="polite" aria-busy="false" aria-label="Conversation" tabindex="0">
         <div class="empty" id="empty">
-          <h2>Everything here runs on this computer.</h2>
-          <p>Nothing you type leaves it. Ask a question, or start with one of these:</p>
+          <h2>Answers from your own engine.</h2>
+          <p>No cloud service involved: your chats stay on the computer running this server. Ask a question, or start with one of these:</p>
           <ul class="starters" id="starters">
             <li><button type="button">What is 17.5% of 2,480?</button><span>uses the calculator</span></li>
             <li><button type="button">What day of the week is it today?</button><span>uses the clock</span></li>
@@ -58,7 +58,7 @@
 
   <dialog id="memoryDialog" aria-labelledby="memoryTitle">
     <h2 id="memoryTitle">What I remember about you</h2>
-    <p class="muted">Facts picked up from your messages. Every new answer can use them, and they're stored only on this computer.</p>
+    <p class="muted">Facts picked up from your messages. Every new answer can use them, and they're stored on the computer running this server.</p>
     <ul class="memory-list" id="memoryList"></ul>
     <form method="dialog"><button class="btn">Close</button></form>
   </dialog>
@@ -82,7 +82,7 @@
         <input type="password" id="setKey" autocomplete="off" aria-describedby="keyHelp">
         <small id="keyHelp">Only needed if the server was started with -api-keys.</small>
       </div>
-      <button class="btn">Save</button>
+      <button class="btn">Done</button>
     </form>
   </dialog>
 
