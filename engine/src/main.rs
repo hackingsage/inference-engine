@@ -7,10 +7,10 @@
 //!   engine logits   --model m.gguf --prompt "..." [--top 10]   most likely next tokens: id, log-probability
 //!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
-//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090 --gpu 1 (GPU reads prompts)]
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090 --gpu 1 (GPU reads prompts) --mmproj vision.gguf]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
-//! Common options: --json true (constrain output to one JSON object)  --draft small.gguf --spec-k 4 (speculative)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
+//! Common options: --json true (constrain output to one JSON object)  --draft small.gguf --spec-k 4 (speculative)  --mmproj vision.gguf --image square.ppm (with <image> in the prompt)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
 
 mod batch;
 mod bench;
@@ -20,7 +20,9 @@ mod gguf;
 mod json;
 #[cfg(feature = "vulkan")]
 mod gpu;
+mod mla;
 mod model;
+mod moe;
 mod ops;
 mod quant;
 mod scheduler;
@@ -31,6 +33,7 @@ mod spec;
 mod telemetry;
 mod threadpool;
 mod tokenizer;
+mod vision;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -165,7 +168,44 @@ fn run() -> Result<()> {
         ops::kernels().name
     );
 
+    let mmproj = args.get("mmproj").map(|p| Gguf::open(Path::new(p))).transpose()?;
+    let vision = mmproj.as_ref().map(vision::Vision::load).transpose()?;
+    if let Some(v) = vision.as_ref().filter(|v| v.out_dim != model.cfg.dim) {
+        return Err(format!("--mmproj is for a model of dim {}, this one has {}", v.out_dim, model.cfg.dim).into());
+    }
+
     match args.cmd.as_str() {
+        "generate" if args.get("image").is_some() => {
+            let v = vision.as_ref().ok_or("--image needs --mmproj, the model's vision file")?;
+            let rgb = vision::read_ppm(&std::fs::read(args.req("image")?)?)?;
+            let t = std::time::Instant::now();
+            let (prompt, images) = vision::splice(v, &tok, args.req("prompt")?, &[rgb])?;
+            eprintln!("[picture read in {:.0} ms: {} tokens]", t.elapsed().as_secs_f64() * 1e3, v.tokens());
+            let params = GenParams {
+                max_tokens: args.num("max-tokens", 256)?,
+                temperature: args.num("temperature", 0.7)?,
+                top_p: args.num("top-p", 0.9)?,
+                seed: args.num("seed", 42)?,
+                json: args.get("json") == Some("true"),
+            };
+            // The server's scheduler already runs prompts with pictures; give it this one request.
+            let ctx: usize = args.num("ctx", 2048)?;
+            let mut kv = kv::PagedKv::for_model(ctx.div_ceil(kv::BLOCK), &model.cfg);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (events, out) = std::sync::mpsc::channel();
+            let max_tokens = params.max_tokens.min(ctx.saturating_sub(prompt.len()));
+            tx.send(scheduler::Request { prompt, params: GenParams { max_tokens, ..params }, images, events })?;
+            drop(tx);
+            scheduler::run(&model, &tok, &mut kv, rx, &scheduler::Config { max_seqs: 1, max_batch_tokens: 256 }, None);
+            for e in out {
+                match e {
+                    scheduler::Event::Text(t) => print!("{t}"),
+                    scheduler::Event::Error(e) => return Err(e.into()),
+                    scheduler::Event::Done(_) => println!(),
+                }
+            }
+            Ok(())
+        }
         "generate" => {
             let params = GenParams {
                 max_tokens: args.num("max-tokens", 256)?,
@@ -238,10 +278,9 @@ fn run() -> Result<()> {
             args.get("ab"),
         ),
         "serve" => {
-            let kv_dim = model.cfg.n_kv_heads * model.cfg.head_dim;
-            let per_block = 2 * model.cfg.n_layers * kv::BLOCK * kv_dim * 4; // K + V, f32
+            let per_block = model.cfg.n_layers * kv::BLOCK * (model.cfg.kv_k_dim + model.cfg.kv_v_dim) * 4; // f32
             let n_blocks = (args.num("kv-mb", 2048usize)? << 20) / per_block;
-            let mut kv = kv::PagedKv::new(n_blocks, model.cfg.n_layers, kv_dim);
+            let mut kv = kv::PagedKv::for_model(n_blocks, &model.cfg);
             let cfg = scheduler::Config {
                 max_seqs: args.num("max-seqs", 8)?,
                 max_batch_tokens: args.num("batch-tokens", 256)?,
@@ -267,7 +306,7 @@ fn run() -> Result<()> {
             let gpu = prefill.as_mut().map(|p| p as &mut dyn scheduler::Prefill);
             #[cfg(not(feature = "vulkan"))]
             let gpu = None;
-            server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg, gpu)
+            server::serve(args.get("addr").unwrap_or("127.0.0.1:7070"), &model, &tok, &mut kv, &cfg, gpu, vision.as_ref())
         }
         other => Err(format!("unknown command '{other}' (try: engine help)").into()),
     }

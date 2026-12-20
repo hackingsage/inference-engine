@@ -88,7 +88,11 @@ token budget is the knob trading new users' time to first token against existing
 {{#include ../../../engine/src/batch.rs:forward_batch}}
 ```
 
-Compare it with `forward_prefill` from Part II: the matmuls are identical. Three things now depend on
+There are some side paths in here for models you haven't met: experts (`router`), latent attention (`mla`), a `window`,
+extra norms and fixed multipliers. [Part VII](../advanced/moe.md) explains them. For a Llama model they all do nothing, so
+skip them for now.
+
+Compare the rest with `forward_prefill` from Part II: the matmuls are identical. Three things now depend on
 *which sequence* a token belongs to, and the flattened `who` table answers that for each token:
 
 1. **RoPE** uses the token's own position.

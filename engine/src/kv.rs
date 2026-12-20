@@ -13,6 +13,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use crate::model::Config;
+
 /// Positions per block. Small blocks waste less memory at the end of each sequence; big blocks mean
 /// smaller block tables and fewer hash lookups. vLLM's default is 16 too.
 pub const BLOCK: usize = 16;
@@ -21,8 +23,9 @@ pub const BLOCK: usize = 16;
 pub struct PagedKv {
     pub n_blocks: usize,
     n_layers: usize,
-    kv_dim: usize,
-    /// Layout: [block][layer][position in block][kv_dim]. One block holds all layers of 16 positions.
+    k_dim: usize,
+    v_dim: usize,
+    /// Layout: [block][layer][position in block][k_dim] (v: [v_dim]). One block holds all layers of 16 positions.
     k: Vec<f32>,
     v: Vec<f32>,
     /// How many sequences currently use each block.
@@ -47,14 +50,24 @@ pub fn chain_hash(prev: u64, tokens: &[u32]) -> u64 {
 }
 
 impl PagedKv {
+    #[cfg(test)]
     pub fn new(n_blocks: usize, n_layers: usize, kv_dim: usize) -> PagedKv {
-        let len = n_blocks * n_layers * BLOCK * kv_dim;
+        Self::with_dims(n_blocks, n_layers, kv_dim, kv_dim)
+    }
+
+    pub fn for_model(n_blocks: usize, c: &Config) -> PagedKv {
+        Self::with_dims(n_blocks, c.n_layers, c.kv_k_dim, c.kv_v_dim)
+    }
+
+    fn with_dims(n_blocks: usize, n_layers: usize, k_dim: usize, v_dim: usize) -> PagedKv {
+        let len = n_blocks * n_layers * BLOCK;
         PagedKv {
             n_blocks,
             n_layers,
-            kv_dim,
-            k: vec![0.0; len],
-            v: vec![0.0; len],
+            k_dim,
+            v_dim,
+            k: vec![0.0; len * k_dim],
+            v: vec![0.0; len * v_dim],
             refs: vec![0; n_blocks],
             hash_of: vec![None; n_blocks],
             free: (0..n_blocks as u32).rev().collect(),
@@ -69,28 +82,28 @@ impl PagedKv {
 
     #[inline]
     fn offset(&self, block: u32, layer: usize, slot: usize) -> usize {
-        ((block as usize * self.n_layers + layer) * BLOCK + slot) * self.kv_dim
+        (block as usize * self.n_layers + layer) * BLOCK + slot
     }
 
     // ANCHOR: lookup
     /// K and V of one position: physical block `block`, slot `slot` (= position % BLOCK).
     #[inline]
     pub fn k(&self, layer: usize, block: u32, slot: usize) -> &[f32] {
-        let o = self.offset(block, layer, slot);
-        &self.k[o..o + self.kv_dim]
+        let o = self.offset(block, layer, slot) * self.k_dim;
+        &self.k[o..o + self.k_dim]
     }
     #[inline]
     pub fn v(&self, layer: usize, block: u32, slot: usize) -> &[f32] {
-        let o = self.offset(block, layer, slot);
-        &self.v[o..o + self.kv_dim]
+        let o = self.offset(block, layer, slot) * self.v_dim;
+        &self.v[o..o + self.v_dim]
     }
     // ANCHOR_END: lookup
 
     pub fn write(&mut self, layer: usize, block: u32, slot: usize, k: &[f32], v: &[f32]) {
         debug_assert!(self.hash_of[block as usize].is_none(), "writing into a shared (hashed) block");
         let o = self.offset(block, layer, slot);
-        self.k[o..o + self.kv_dim].copy_from_slice(k);
-        self.v[o..o + self.kv_dim].copy_from_slice(v);
+        self.k[o * self.k_dim..(o + 1) * self.k_dim].copy_from_slice(k);
+        self.v[o * self.v_dim..(o + 1) * self.v_dim].copy_from_slice(v);
     }
 
     /// Blocks that `alloc` could hand out right now.

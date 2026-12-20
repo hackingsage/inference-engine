@@ -298,7 +298,10 @@ now enters the accumulator at a different point. So the test is two-part:
 - every (row, token) is **bit-identical** to the same row and token run through a 1 x 1 tile. A
   token's result must not depend on which tile, or which batch, it landed in. That's what keeps
   `mixed_batch_matches_separate_runs` and `concurrent_greedy_matches_sequential` green: the same
-  token gets the same logits whether it's batched with 0 or 15 others.
+  token gets the same logits whether it's batched with 1 or 15 others.
+
+(An earlier version of this page said "0 or 15". That was wrong. A token *alone* in its batch uses the per-token
+kernel, whose last digit can differ. [Mixture of Experts](moe.md) tells how that came to light, and what it does.)
 
 ### The results (same-run A/B, `--ab kernels`)
 

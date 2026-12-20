@@ -137,10 +137,8 @@ instead of computing the wrong thing.
 > **What could be different**
 >
 > - **A Jinja engine** for `tokenizer.chat_template`, so new families need no Go code for their chat format.
-> - **SentencePiece** tokenizers (Llama 2, Gemma) are a different algorithm entirely: unigram or BPE over
->   characters with byte fallback.
-> - **Mixture of experts** (Mixtral, Qwen-MoE): replace the FFN with a router that picks 2 of N expert FFNs
->   per token. The attention part is unchanged.
+> - **More distant relatives.** [Mixture of Experts](moe.md), [sliding windows and latent attention](attention-scales.md)
+>   and [pictures](vision.md) change the model itself, not just its details. They have their own chapters.
 
 ## Exercises
 

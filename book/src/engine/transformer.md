@@ -187,6 +187,8 @@ point, and **rotates** it by an angle proportional to the token's position:
 > If q is at position m (rotated by mθ) and k is at position n (rotated by nθ), what angle ends up in
 > the dot product q·k?
 
+(`rope_with` exists for later models that need a second set of speeds. The `neox` half is for Qwen and Gemma.)
+
 Rotations compose: the dot product of two rotated vectors depends only on the angle *between* them,
 `(m − n)θ`. So attention scores depend on **relative** distance, not absolute position. That's
 exactly what you'd want in language ("the word 2 back" matters more than "word #4,817").

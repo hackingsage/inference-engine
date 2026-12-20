@@ -25,6 +25,8 @@ TEXT = ("The capital of France is Paris, and the capital of Japan is Tokyo. In 1
         "Water boils at 100 degrees Celsius at sea level because")
 WORDS = TEXT.split(" ")
 PROMPTS = [" ".join(WORDS[:n]) for n in (2, 5, 8, 12, 15, 20, 24, 30, 35, 38, 44, len(WORDS))]
+# Longer than Gemma's 512-token attention window, with a fact at the start that only the full layers can see.
+PROMPTS.append("The password is heron. " + "The sea is calm today and the boats are out. " * 80 + "The password is")
 
 
 def post(path: str, body: dict) -> dict:
@@ -40,7 +42,7 @@ def run(cmd: str, model: str, prompt: str, *extra: str) -> list[list[str]]:
 
 
 def check(server: str, model: str) -> bool:
-    proc = subprocess.Popen([server, "-m", model, "--device", "none", "-c", "512", "--port", "7099", "-np", "1"],
+    proc = subprocess.Popen([server, "-m", model, "--device", "none", "-c", "2048", "--port", "7099", "-np", "1"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(120):

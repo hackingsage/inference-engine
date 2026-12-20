@@ -2,6 +2,7 @@
 //! gateway owns everything HTTP (auth, queueing, OpenAI compatibility, SSE). See the book, appendix "Decision Log" (4).
 //!
 //!   -> {"prompt": "...", "max_tokens": 128, "temperature": 0.7, "top_p": 0.9, "seed": 1}\n
+//!      (optional: "json": true, "images": [base64 RGB pixels, ...], "traceparent": "...")
 //!   <- {"token": "Hel"}\n
 //!   <- {"token": "lo"}\n
 //!   <- {"done": true, "finish_reason": "stop", "prompt_tokens": 12, ...}\n
@@ -18,12 +19,14 @@ use std::sync::mpsc::{self, Sender};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::batch::Embeds;
 use crate::generate::GenParams;
 use crate::gguf::Result;
 use crate::kv::PagedKv;
 use crate::model::Model;
 use crate::scheduler::{self, Event, Prefill};
 use crate::tokenizer::Tokenizer;
+use crate::vision::Vision;
 
 #[derive(Deserialize)]
 struct Request {
@@ -39,6 +42,9 @@ struct Request {
     /// Constrain the output to a single JSON object (constrained decoding).
     #[serde(default)]
     json: bool,
+    /// One per `<image>` in the prompt: base64 of raw RGB pixels, in the size the vision model wants.
+    #[serde(default)]
+    images: Vec<String>,
     /// W3C trace context from the gateway ("00-<trace id>-<span id>-01"), for distributed tracing.
     #[serde(default)]
     traceparent: Option<String>,
@@ -56,7 +62,7 @@ fn default_top_p() -> f32 {
 const MAX_REQUEST_BYTES: u64 = 4 << 20;
 
 // ANCHOR: serve
-pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: &scheduler::Config, gpu: Option<&mut dyn Prefill>) -> Result<()> {
+pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: &scheduler::Config, gpu: Option<&mut dyn Prefill>, vision: Option<&Vision>) -> Result<()> {
     let listener = TcpListener::bind(addr)?;
     eprintln!(
         "engine listening on {addr} | up to {} sequences per batch, {} tokens per step | KV pool {} tokens ({:.0} MiB)",
@@ -75,7 +81,7 @@ pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: 
                     Ok(c) => {
                         let tx = tx.clone();
                         scope.spawn(move || {
-                            if let Err(e) = handle(c, tok, model.cfg.max_ctx, tx) {
+                            if let Err(e) = handle(c, tok, model.cfg.max_ctx, tx, vision) {
                                 eprintln!("request failed: {e}");
                             }
                         });
@@ -91,7 +97,7 @@ pub fn serve(addr: &str, model: &Model, tok: &Tokenizer, kv: &mut PagedKv, cfg: 
 }
 // ANCHOR_END: serve
 
-fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<scheduler::Request>) -> Result<()> {
+fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<scheduler::Request>, vision: Option<&Vision>) -> Result<()> {
     let received = std::time::SystemTime::now();
     conn.set_nodelay(true)?; // send each token immediately instead of batching small packets (Nagle)
     let mut writer = conn.try_clone()?;
@@ -111,8 +117,13 @@ fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<schedu
         json: req.json,
     };
     let (events, rx) = mpsc::channel();
-    // Tokenizing here, on the connection's thread, keeps that work off the scheduler's critical path.
-    sched.send(scheduler::Request { prompt: tok.encode(&req.prompt), params, events })?;
+    // Tokenizing (and looking at pictures) here, on the connection's thread, keeps that work off the
+    // scheduler's critical path.
+    let (prompt, images) = match read_prompt(&req, tok, vision) {
+        Ok(p) => p,
+        Err(e) => return send(&mut writer, &json!({"error": e.to_string()})),
+    };
+    sched.send(scheduler::Request { prompt, params, images, events })?;
     drop(sched);
 
     for ev in rx {
@@ -139,6 +150,55 @@ fn handle(conn: TcpStream, tok: &Tokenizer, max_ctx: usize, sched: Sender<schedu
         }
     }
     send(&mut writer, &json!({"error": "engine stopped"}))
+}
+
+fn read_prompt(req: &Request, tok: &Tokenizer, vision: Option<&Vision>) -> Result<(Vec<u32>, Vec<Embeds>)> {
+    if req.images.is_empty() {
+        return Ok((tok.encode(&req.prompt), Vec::new()));
+    }
+    let v = vision.ok_or("this engine can't read images: start it with --mmproj")?;
+    let pictures = req.images.iter().map(|s| base64(s)).collect::<Result<Vec<_>>>()?;
+    crate::vision::splice(v, tok, &req.prompt, &pictures)
+}
+
+/// Standard base64, with or without padding.
+fn base64(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for group in s.chunks(4) {
+        let mut bits = 0u32;
+        for &c in group {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err("image is not valid base64".into()),
+            };
+            bits = bits << 6 | v as u32;
+        }
+        if group.len() == 1 {
+            return Err("image is not valid base64".into());
+        }
+        bits <<= 6 * (4 - group.len());
+        out.extend_from_slice(&bits.to_be_bytes()[1..group.len()]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_values() {
+        for (text, want) in [("", ""), ("Zg==", "f"), ("Zm8=", "fo"), ("Zm8", "fo"), ("Zm9v", "foo"), ("Zm9vYmFy", "foobar")] {
+            assert_eq!(base64(text).unwrap(), want.as_bytes(), "{text}");
+        }
+        assert_eq!(base64("+/8A").unwrap(), [0xfb, 0xff, 0x00]);
+        assert!(base64("Zm9v!").is_err() && base64("Z").is_err());
+    }
 }
 
 fn send(w: &mut TcpStream, v: &serde_json::Value) -> Result<()> {

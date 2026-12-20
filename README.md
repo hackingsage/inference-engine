@@ -6,7 +6,7 @@
 [![CI](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/hackingsage/inference-engine/actions/workflows/ci.yml)
 
 > **📖 The book: [hackingsage.github.io/inference-engine](https://hackingsage.github.io/inference-engine/)**
-> 43 chapters that teach every line of this repo, from the first byte of a model file to a GPU forward pass.
+> 46 chapters that teach every line of this repo, from the first byte of a model file to a GPU forward pass.
 
 An LLM serving stack built from scratch, in three languages, each doing what it's best at:
 
@@ -32,12 +32,12 @@ mdbook serve book --open
 | | |
 |---|---|
 | Machine | Intel Core Ultra 9 185H (6P + 8E + 2LP cores, 22 threads), 32 GB RAM, Intel Arc iGPU, Windows 11 |
-| Models | SmolLM2 (360M, 1.7B), Qwen2.5 (1.5B, 3B) and Llama 3.2 (3B), as GGUF files |
+| Models | SmolLM2, Llama 3.2, Qwen2.5, Gemma 3 (sliding-window attention), Granite 3.1 MoE (mixture of experts), MiniCPM3 (latent attention) and SmolVLM (reads pictures), as GGUF files |
 | Kernels | int8 activations; AVX2 and AVX-VNNI kernels for Q8_0, Q4_0, Q4_K, Q6_K (runtime-detected) |
 | 360M generate / read prompt | ~123 / ~364 tok/s on the CPU, ~91 / ~1453 tok/s on the GPU (Part I baseline: ~25 / ~23) |
 | 1.7B generate / read prompt | ~44 / ~101 tok/s on the CPU, ~36 / ~411 tok/s on the GPU |
 | vs llama.cpp, same laptop and files | generating: tied on the 360M, ~15% slower on larger models at its best CPU settings; reading prompts: 1.8-3.4x slower on the CPU; on the GPU tied on the 360M, ~1.5x slower on larger models. [Full comparison and why](https://hackingsage.github.io/inference-engine/advanced/vs-llamacpp.html) |
-| Correctness | token ids match Hugging Face 15/15 and llama.cpp 12/12; next-token probabilities within 0.01 of llama.cpp's on average (4 models); Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
+| Correctness | token ids match Hugging Face 15/15 and llama.cpp 12/12; next-token probabilities within 0.01 of llama.cpp's on average (7 models); the vision encoder's output checked against llama.cpp's; Q4_K/Q6_K/Q8_0 dequant bit-identical to llama.cpp's gguf-py; batched prefill logits identical to token-by-token |
 | Serving | Continuous batching over a paged KV cache with prefix sharing (`engine serve --max-seqs 8`); at 8 clients, median time to first token 11.5 s -> 3.0 s vs one-at-a-time |
 | Gateway | OpenAI `/v1/chat/completions` (blocking + streaming, native tool calls), `/v1/models`, `/healthz`, `/metrics` with latency histograms |
 | More models | SmolLM2, **Qwen2.5** (1.5B/3B) and **Llama 3.2** (3B): tokenizers match Hugging Face 15/15 on each family; agent evals 29/60 (SmolLM2-1.7B) -> 50/60 (Qwen2.5-3B) -> 52/60 (Llama-3.2-3B) |
@@ -65,7 +65,7 @@ drafted the documentation under Arul's direction.
 Run the engine and the gateway (below), then open **http://127.0.0.1:8080/**: a ChatGPT-style chat that
 streams answers, keeps your conversations, remembers facts about you across chats (grounded so it can't
 invent them), summarizes long chats to fit the context window, and uses a calculator and a clock when
-needed. All local.
+needed. With SmolVLM you can also attach a picture and ask about it. All local.
 
 ![The chat app](book/src/advanced/chat-app.png)
 
@@ -113,6 +113,15 @@ This is a learning project, and contributing is a good way to learn from it. [CO
 how to start. Each [open issue](https://github.com/hackingsage/inference-engine/issues) says what it teaches, where
 to begin and when it's done.
 
+## Pictures
+
+```powershell
+.\engine\target\release\engine serve --model models\SmolVLM-500M-Instruct-Q8_0.gguf --mmproj models\mmproj-SmolVLM-500M-Instruct-f16.gguf
+cd server; go run . -template smolvlm     # then open http://127.0.0.1:8080/ and attach a picture
+```
+
+Other models need their own `-template`: `chatml` (SmolLM2, Qwen2.5, MiniCPM3), `llama3`, `gemma`, `granite`.
+
 ## Tests
 
 ```powershell
@@ -141,6 +150,7 @@ Windows (plus `--features vulkan`), Go with `-race`, Python 3.11 and 3.13, and t
 | `engine/src/ops.rs` | f16 decode, quantized dot products, matmul, norms | `dot_row`, `matmul` |
 | `engine/src/model.rs` | Llama forward pass, RoPE, GQA, KV cache | `forward` |
 | `engine/src/tokenizer.rs` | byte-level BPE, pre-tokenizer, UTF-8 streaming | `encode`, `pretokenize` |
+| `engine/src/moe.rs`, `mla.rs`, `vision.rs` | mixture of experts, latent attention, the picture encoder | `route`, `attend`, `encode_pixels` |
 | `engine/src/generate.rs` | sampler, generation loop, prefix reuse | `generate` |
 | `engine/src/server.rs` | TCP JSON-lines protocol | whole file (short) |
 | `server/` | Go gateway: `openai.go`, `template.go`, `gate.go`, `engine.go` | `handleChat` |

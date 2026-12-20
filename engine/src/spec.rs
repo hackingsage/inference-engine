@@ -37,7 +37,7 @@ impl<'m, 'a> Runner<'m, 'a> {
     fn new(model: &'m Model<'a>, ctx: usize) -> Runner<'m, 'a> {
         let c = &model.cfg;
         let n_blocks = ctx.div_ceil(BLOCK);
-        let mut kv = PagedKv::new(n_blocks, c.n_layers, c.n_kv_heads * c.head_dim);
+        let mut kv = PagedKv::for_model(n_blocks, c);
         let blocks = (0..n_blocks).map(|_| kv.alloc().expect("sized above")).collect();
         Runner { model, kv, blocks, computed: 0 }
     }
@@ -49,11 +49,11 @@ impl<'m, 'a> Runner<'m, 'a> {
         let split = new.len() - want; // everything before `split` needs no logits
         let mut items = Vec::new();
         if split > 0 {
-            items.push(Item { tokens: &new[..split], start: from, blocks: &self.blocks, logits: false });
+            items.push(Item { tokens: &new[..split], start: from, blocks: &self.blocks, logits: false, images: &[] });
         }
         // One single-token item per position we want logits for: forward_batch returns one row per item.
         for (i, t) in new[split..].chunks(1).enumerate() {
-            items.push(Item { tokens: t, start: from + split + i, blocks: &self.blocks, logits: true });
+            items.push(Item { tokens: t, start: from + split + i, blocks: &self.blocks, logits: true, images: &[] });
         }
         let out = self.model.forward_batch(&mut self.kv, &items);
         self.computed = tokens.len();

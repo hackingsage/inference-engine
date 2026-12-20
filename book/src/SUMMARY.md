@@ -64,6 +64,9 @@
 
 - [Making It Feel Like ChatGPT](advanced/chat-app.md)
 - [More Models: Llama 3 and Qwen2.5](advanced/models.md)
+- [Mixture of Experts](advanced/moe.md)
+- [Attention That Scales: Windows and Latents](advanced/attention-scales.md)
+- [Teaching It to See](advanced/vision.md)
 - [Speculative Decoding](advanced/speculative.md)
 - [How Good Is It? Measuring Against llama.cpp](advanced/vs-llamacpp.md)
 - [Observability: Traces Through Three Languages](advanced/observability.md)

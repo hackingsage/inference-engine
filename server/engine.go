@@ -17,8 +17,10 @@ type EngineRequest struct {
 	Temperature float64 `json:"temperature"`
 	TopP        float64 `json:"top_p"`
 	Seed        *uint64 `json:"seed,omitempty"`
-	JSON        bool    `json:"json,omitempty"`        // constrain the output to one JSON object
-	Traceparent string  `json:"traceparent,omitempty"` // W3C trace context, so the engine's spans join our trace
+	JSON        bool    `json:"json,omitempty"` // constrain the output to one JSON object
+	// One per <image> in Prompt: base64 of raw RGB pixels (image.go).
+	Images      []string `json:"images,omitempty"`
+	Traceparent string   `json:"traceparent,omitempty"` // W3C trace context, so the engine's spans join our trace
 }
 
 type EngineEvent struct {

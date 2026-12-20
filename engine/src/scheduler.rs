@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
-use crate::batch::Item;
+use crate::batch::{Embeds, Item};
 use crate::generate::{GenParams, Sampler, Stats};
 use crate::gguf::Result;
 use crate::json::TokenTable;
@@ -21,6 +21,7 @@ use crate::tokenizer::{Tokenizer, Utf8Stream};
 pub struct Request {
     pub prompt: Vec<u32>,
     pub params: GenParams,
+    pub images: Vec<Embeds>,
     /// Where this request's output goes. If the receiver is gone, the client left: cancel.
     pub events: Sender<Event>,
 }
@@ -57,6 +58,7 @@ struct Seq {
     events: Sender<Event>,
     /// Prompt + generated tokens. tokens[..computed] have K/V in the cache.
     tokens: Vec<u32>,
+    images: Vec<Embeds>,
     computed: usize,
     n_prompt: usize,
     /// Physical KV block for every 16 positions, reserved up front for the whole request.
@@ -117,6 +119,7 @@ fn admit(model: &Model, kv: &mut PagedKv, r: Request) -> Admit {
         events: r.events,
         n_prompt: r.prompt.len(),
         tokens: r.prompt,
+        images: r.images,
         computed: cached,
         cached,
         blocks,
@@ -134,6 +137,9 @@ impl Seq {
     /// How many tokens to hand to a `Prefill` with room for `ctx` positions (0 = none). The prompt's last
     /// token always stays here: `forward_batch` turns it into the logits we sample from.
     fn offload(&self, ctx: usize) -> usize {
+        if !self.images.is_empty() {
+            return 0; // a `Prefill` gets token ids only
+        }
         let n = (self.tokens.len() - 1).min(ctx).saturating_sub(self.computed);
         if n < MIN_PREFILL { 0 } else { n }
     }
@@ -275,6 +281,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
                     start: s.computed,
                     blocks: &s.blocks,
                     logits: s.computed + k == s.tokens.len(),
+                    images: &s.images,
                 }
             })
             .collect();
@@ -331,7 +338,7 @@ mod tests {
             }
             self.left -= 1;
             let n = (tokens.len() - start).min(48);
-            self.model.forward_batch(kv, &[Item { tokens: &tokens[start..start + n], start, blocks, logits: false }]);
+            self.model.forward_batch(kv, &[Item { tokens: &tokens[start..start + n], start, blocks, logits: false, images: &[] }]);
             self.tokens += n;
             Ok(n)
         }
@@ -377,7 +384,7 @@ mod tests {
                 .iter()
                 .map(|p| {
                     let (etx, erx) = mpsc::channel();
-                    tx.send(Request { prompt: tok.encode(p), params: params.clone(), events: etx }).unwrap();
+                    tx.send(Request { prompt: tok.encode(p), params: params.clone(), images: Vec::new(), events: etx }).unwrap();
                     erx
                 })
                 .collect();

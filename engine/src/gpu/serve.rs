@@ -93,8 +93,8 @@ mod tests {
         for (p, b) in prompts.iter().zip(&blocks) {
             let n = p.len() - 1;
             assert!(n > 128, "needs more than one chunk");
-            let gpu = model.forward_batch(&mut kv, &[Item { tokens: &p[n..], start: n, blocks: &b[0], logits: true }]);
-            let cpu = model.forward_batch(&mut kv, &[Item { tokens: p, start: 0, blocks: &b[1], logits: true }]);
+            let gpu = model.forward_batch(&mut kv, &[Item { tokens: &p[n..], start: n, blocks: &b[0], logits: true, images: &[] }]);
+            let cpu = model.forward_batch(&mut kv, &[Item { tokens: p, start: 0, blocks: &b[1], logits: true, images: &[] }]);
             eprintln!("{n} tokens: max rel diff {:.2e}", rel_err(&gpu, &cpu));
             assert!(rel_err(&gpu, &cpu) < 5e-2);
             assert_eq!(argmax(&gpu), argmax(&cpu));

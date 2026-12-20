@@ -100,11 +100,11 @@ impl<'m, 'a> Sweep<'m, 'a> {
     fn new(model: &'m Model<'a>) -> Self {
         let c = &model.cfg;
         let ctx: usize = 128; // each sequence: 100 cached positions, then the measured step at position 100
-        let mut kv = PagedKv::new(16 * ctx.div_ceil(BLOCK), c.n_layers, c.n_kv_heads * c.head_dim);
+        let mut kv = PagedKv::for_model(16 * ctx.div_ceil(BLOCK), c);
         let seqs: Vec<Vec<u32>> = (0..16).map(|_| (0..ctx.div_ceil(BLOCK)).map(|_| kv.alloc().unwrap()).collect()).collect();
         let prompt: Vec<u32> = (0..100).map(|i| 1000 + i).collect();
         for b in &seqs {
-            model.forward_batch(&mut kv, &[Item { tokens: &prompt, start: 0, blocks: b, logits: false }]);
+            model.forward_batch(&mut kv, &[Item { tokens: &prompt, start: 0, blocks: b, logits: false, images: &[] }]);
         }
         let mut st = State::new(c, ctx);
         for (pos, &t) in prompt.iter().enumerate() {
@@ -116,7 +116,7 @@ impl<'m, 'a> Sweep<'m, 'a> {
     /// Wall time of each of `reps` decode steps with n sequences (n = 0: `forward()`), after a warm-up.
     fn step_ms(&mut self, n: usize, reps: usize) -> Vec<f64> {
         let next = [42u32];
-        let items: Vec<Item> = self.seqs[..n].iter().map(|b| Item { tokens: &next, start: 100, blocks: b, logits: true }).collect();
+        let items: Vec<Item> = self.seqs[..n].iter().map(|b| Item { tokens: &next, start: 100, blocks: b, logits: true, images: &[] }).collect();
         (0..=reps)
             .map(|_| {
                 let t = Instant::now();

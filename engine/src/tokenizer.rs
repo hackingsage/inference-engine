@@ -7,10 +7,11 @@
 //!      possible byte sequence has a spelling in the vocabulary and there is no "unknown" token.
 //!   4. BPE: repeatedly merge the adjacent pair with the lowest merge rank until none applies.
 //!
-//! Not supported: SentencePiece vocabularies (`tokenizer.ggml.model == "llama"`, e.g. TinyLlama,
-//! Llama 2) and Llama 3's exact pre-tokenizer regex. Both are journey exercises.
+//! SentencePiece vocabularies (`tokenizer.ggml.model == "llama"`: Gemma, MiniCPM3, Llama 2) work
+//! differently after step 1: see `sentencepiece`.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::gguf::{Gguf, Result, Value};
 
@@ -22,6 +23,11 @@ pub struct Tokenizer {
     /// Control / user-defined tokens matched literally in the input text.
     special: Vec<(String, u32)>,
     is_control: Vec<bool>,
+    is_special: Vec<bool>,
+    /// SentencePiece only: a score per token (higher = merge earlier).
+    scores: Option<Vec<f32>>,
+    /// SentencePiece only: put a space before the text, and after every special token.
+    space_prefix: bool,
     pub bos: Option<u32>,
     pub add_bos: bool,
     /// Tokens that end generation (EOS plus chat "end of turn" markers).
@@ -57,12 +63,10 @@ fn byte_encoder() -> [char; 256] {
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
         let model = g.get("tokenizer.ggml.model").and_then(Value::as_str).unwrap_or("?");
-        if model != "gpt2" {
-            return Err(format!(
-                "tokenizer model '{model}' not supported (only byte-level BPE 'gpt2'; SentencePiece is a journey exercise)"
-            )
-            .into());
+        if model != "gpt2" && model != "llama" {
+            return Err(format!("tokenizer model '{model}' not supported (only 'gpt2' and 'llama')").into());
         }
+        let spm = model == "llama";
         let strs = |key: &str| -> Result<Vec<String>> {
             let arr = g.get(key).and_then(Value::as_arr).ok_or_else(|| format!("missing {key}"))?;
             Ok(arr.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect())
@@ -70,8 +74,17 @@ impl Tokenizer {
         let vocab = strs("tokenizer.ggml.tokens")?;
         let ids: HashMap<String, u32> = vocab.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
 
+        let scores = if spm {
+            let arr = g.get("tokenizer.ggml.scores").and_then(Value::as_arr).ok_or("missing tokenizer.ggml.scores")?;
+            if arr.len() != vocab.len() {
+                return Err("tokenizer.ggml.scores has the wrong length".into());
+            }
+            Some(arr.iter().map(|v| v.as_f32().unwrap_or(f32::NEG_INFINITY)).collect())
+        } else {
+            None
+        };
         let mut merges = HashMap::new();
-        for (rank, m) in strs("tokenizer.ggml.merges")?.iter().enumerate() {
+        for (rank, m) in if spm { Vec::new() } else { strs("tokenizer.ggml.merges")? }.iter().enumerate() {
             let Some((a, b)) = m.split_once(' ') else { continue };
             if let (Some(&ia), Some(&ib), Some(&im)) = (ids.get(a), ids.get(b), ids.get(&format!("{a}{b}"))) {
                 merges.insert((ia, ib), (rank as u32, im));
@@ -92,6 +105,8 @@ impl Tokenizer {
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
         special.sort_by_key(|(s, _)| std::cmp::Reverse(s.len())); // longest match wins
+        let mut is_special = is_control.clone();
+        special.iter().for_each(|&(_, id)| is_special[id as usize] = true);
 
         let id_of = |key: &str| g.get(key).and_then(Value::as_u64).map(|v| v as u32);
         let eos = id_of("tokenizer.ggml.eos_token_id").ok_or("missing eos_token_id")?;
@@ -100,7 +115,7 @@ impl Tokenizer {
             eog.push(e);
         }
         // Chat models end a turn with these even when EOS is something else.
-        for marker in ["<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<|endoftext|>"] {
+        for marker in ["<|im_end|>", "<|eot_id|>", "<|end_of_text|>", "<|endoftext|>", "<end_of_turn>", "<end_of_utterance>"] {
             if let Some(&id) = ids.get(marker) {
                 eog.push(id);
             }
@@ -114,7 +129,7 @@ impl Tokenizer {
             add_bos: g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(matches!(
                 g.get("tokenizer.ggml.pre").and_then(Value::as_str),
                 Some("llama-bpe" | "llama3" | "smaug-bpe")
-            )),
+            ) || spm),
             split_digits: pre == Some("smollm"),
             llama3_digits: match pre {
                 Some("llama-bpe" | "llama3" | "smaug-bpe") => Some(3),
@@ -129,6 +144,9 @@ impl Tokenizer {
             merges,
             special,
             is_control,
+            is_special,
+            scores,
+            space_prefix: spm && g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true),
             eog,
         })
     }
@@ -139,7 +157,12 @@ impl Tokenizer {
 
     /// Control or user-defined token (chat markers like <|im_end|>): never part of normal text.
     pub fn is_special(&self, id: u32) -> bool {
-        self.is_control.get(id as usize) == Some(&true) || self.special.iter().any(|&(_, s)| s == id)
+        self.is_special.get(id as usize) == Some(&true)
+    }
+
+    /// The id of a control or user-defined token, by its exact text.
+    pub fn special_id(&self, text: &str) -> Option<u32> {
+        self.special.iter().find(|(s, _)| s == text).map(|&(_, id)| id)
     }
 
     pub fn token_text(&self, id: u32) -> &str {
@@ -156,11 +179,12 @@ impl Tokenizer {
                 }
             }
         }
+        // Gemma has over 6,000 special tokens: search for the few that occur at all, not for each every time.
+        let present: Vec<&(String, u32)> = self.special.iter().filter(|(s, _)| text.contains(s.as_str())).collect();
         let mut rest = text;
         while !rest.is_empty() {
             // Earliest special token in the remaining text (ties: the longest, thanks to the sort).
-            let next = self
-                .special
+            let next = present
                 .iter()
                 .filter_map(|(s, id)| rest.find(s.as_str()).map(|pos| (pos, *id, s.len())))
                 .min_by_key(|&(pos, _, _)| pos);
@@ -181,6 +205,9 @@ impl Tokenizer {
     // ANCHOR_END: encode
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        if self.scores.is_some() {
+            return self.sentencepiece(text, out);
+        }
         let words = match self.llama3_digits {
             Some(d) => pretokenize_llama3(text, d),
             None => pretokenize(text, self.split_digits),
@@ -217,6 +244,59 @@ impl Tokenizer {
     }
     // ANCHOR_END: bpe
 
+    // ANCHOR: sentencepiece
+    /// SentencePiece: no words and no byte alphabet. Spaces become '▁' and the whole text starts as single
+    /// characters. Then, again and again, the neighbours whose combination has the best score merge. A
+    /// heap keeps the candidates in order, so a long text takes n log n steps instead of n^2.
+    fn sentencepiece(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        let scores = self.scores.as_ref().expect("checked by encode_plain");
+        let text = format!("{}{}", if self.space_prefix { "▁" } else { "" }, text.replace(' ', "▁"));
+        // A linked list of pieces: piece i is text[start..end]; a merged-away piece has start == end.
+        let mut piece: Vec<(usize, usize)> = text.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+        const NONE: usize = usize::MAX;
+        let n = piece.len();
+        let mut next: Vec<usize> = (1..n).chain([NONE]).collect();
+        let mut prev: Vec<usize> = [NONE].into_iter().chain(0..n - 1).collect();
+
+        let mut heap = BinaryHeap::new();
+        let candidate = |piece: &[(usize, usize)], l: usize, r: usize| {
+            let (start, end) = (piece[l].0, piece[r].1);
+            let id = *self.ids.get(&text[start..end])?;
+            Some(Merge { score: scores[id as usize], left: l, right: r, len: end - start })
+        };
+        heap.extend((1..n).filter_map(|r| candidate(&piece, r - 1, r)));
+        while let Some(m) = heap.pop() {
+            let (l, r) = (piece[m.left], piece[m.right]);
+            if l.0 == l.1 || r.0 == r.1 || r.1 - l.0 != m.len {
+                continue; // one side has merged with something else since
+            }
+            piece[m.left].1 = r.1;
+            piece[m.right].0 = r.1;
+            next[m.left] = next[m.right];
+            if next[m.left] != NONE {
+                prev[next[m.left]] = m.left;
+                heap.extend(candidate(&piece, m.left, next[m.left]));
+            }
+            if prev[m.left] != NONE {
+                heap.extend(candidate(&piece, prev[m.left], m.left));
+            }
+        }
+        let mut i = 0;
+        while i != NONE {
+            let s = &text[piece[i].0..piece[i].1];
+            match self.ids.get(s) {
+                Some(&id) => out.push(id),
+                // Not in the vocabulary (a rare character): one token per byte, spelled "<0xE2>".
+                None => out.extend(s.bytes().filter_map(|b| self.ids.get(&format!("<0x{b:02X}>")))),
+            }
+            i = next[i];
+        }
+    }
+    // ANCHOR_END: sentencepiece
+
     /// Raw bytes of one token. Bytes, not a String: a multi-byte character (emoji, Hindi) is often
     /// split across tokens, so a single token's bytes may not be valid UTF-8 on their own.
     // ANCHOR: decode_bytes
@@ -224,6 +304,13 @@ impl Tokenizer {
         let text = self.token_text(id);
         if self.is_control.get(id as usize) == Some(&true) {
             return text.as_bytes().to_vec();
+        }
+        if self.scores.is_some() {
+            let byte = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>')).filter(|t| t.len() == 2);
+            return match byte.and_then(|t| u8::from_str_radix(t, 16).ok()) {
+                Some(b) => vec![b],
+                None => text.replace('▁', " ").into_bytes(),
+            };
         }
         let mut out = Vec::with_capacity(text.len());
         for c in text.chars() {
@@ -236,6 +323,30 @@ impl Tokenizer {
     }
     // ANCHOR_END: decode_bytes
 }
+
+/// Two neighbouring pieces that could become one token. Best score first; ties: leftmost first.
+struct Merge {
+    score: f32,
+    left: usize,
+    right: usize,
+    len: usize,
+}
+impl Ord for Merge {
+    fn cmp(&self, o: &Merge) -> Ordering {
+        self.score.total_cmp(&o.score).then(o.left.cmp(&self.left))
+    }
+}
+impl PartialOrd for Merge {
+    fn partial_cmp(&self, o: &Merge) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl PartialEq for Merge {
+    fn eq(&self, o: &Merge) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Merge {}
 
 /// Turns a stream of token bytes into valid UTF-8 text chunks, holding back incomplete characters.
 #[derive(Default)]
@@ -447,5 +558,37 @@ mod tests {
         assert_eq!(s.push(&snake[..2]), "");
         assert_eq!(s.push(&snake[2..]), "🐍");
         assert_eq!(s.push(&[0xff, b'a']), "\u{FFFD}a");
+    }
+
+    /// A made-up SentencePiece vocabulary, small enough to merge by hand.
+    #[test]
+    fn sentencepiece_merges_by_score() {
+        let vocab = ["<0xC3>", "<0xA9>", "\u{2581}", "a", "b", "c", "ab", "bc", "\u{2581}a", "abc"].map(String::from).to_vec();
+        let scores = vec![0.0, 0.0, -9.0, -9.0, -9.0, -9.0, -2.0, -1.0, -3.0, -4.0];
+        let byte_enc = byte_encoder();
+        let t = Tokenizer {
+            ids: vocab.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect(),
+            is_control: vec![false; vocab.len()],
+            is_special: vec![false; vocab.len()],
+            vocab,
+            merges: HashMap::new(),
+            special: Vec::new(),
+            scores: Some(scores),
+            space_prefix: false,
+            bos: None,
+            add_bos: false,
+            eog: Vec::new(),
+            split_digits: false,
+            llama3_digits: None,
+            whole_word_first: false,
+            byte_dec: HashMap::new(),
+            byte_enc,
+        };
+        assert_eq!(t.encode("abc"), [9]); // "bc" (-1) wins over "ab" (-2), then "a" + "bc" = "abc"
+        assert_eq!(t.encode("ab a"), [6, 8]); // "ab", then " a" as one token
+        assert_eq!(t.encode("\u{e9}b"), [0, 1, 4]); // unknown character: its two UTF-8 bytes
+        assert!(t.encode("").is_empty());
+        let bytes: Vec<u8> = [6, 8, 0, 1].iter().flat_map(|&i| t.decode_bytes(i)).collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "ab a\u{e9}");
     }
 }

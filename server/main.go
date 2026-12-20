@@ -22,7 +22,7 @@ import (
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address (keep 127.0.0.1 unless you add auth)")
 	engineAddr := flag.String("engine", "127.0.0.1:7070", "Rust engine TCP address")
-	tmplName := flag.String("template", "chatml", "chat template: chatml | llama3")
+	tmplName := flag.String("template", "chatml", "chat template: chatml | llama3 | gemma | granite | smolvlm (can see images)")
 	model := flag.String("model", "local", "model name reported by /v1/models")
 	slots := flag.Int("slots", 8, "requests sent to the engine at once (match the engine's --max-seqs)")
 	maxQueue := flag.Int("max-queue", 16, "requests allowed to wait for the engine before returning 429")

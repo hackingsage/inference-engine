@@ -102,9 +102,9 @@ ends it with `<|im_end|>`, which is exactly the stop string the gateway watches 
 > **Pause and predict**
 >
 > GGUF files contain the official template as a Jinja program (`tokenizer.chat_template`). Why do we
-> hard-code two templates instead of running it?
+> hard-code a few templates instead of running it?
 
-Running it needs a Jinja interpreter in Go: a sizeable dependency for two formats we know exactly. The
+Running it needs a Jinja interpreter in Go: a sizeable dependency for five formats we know exactly. The
 trade-off is that a new model family needs a few lines of Go. llama.cpp went the other way and embedded
 a Jinja subset, because it supports hundreds of models. Neither choice is wrong; they serve different
 scales.

@@ -1,16 +1,20 @@
 //! The Llama transformer forward pass, one token at a time.
 //!
-//! Same architecture family as Llama 2/3, SmolLM2, TinyLlama, Mistral (without sliding window):
+//! Same architecture family as Llama 2/3, SmolLM2, TinyLlama, Mistral (without sliding window).:
 //!   x = embed(token)
 //!   per layer:  x += Attention(RMSNorm(x))      (grouped-query attention, RoPE positions, KV cache)
 //!               x += FFN(RMSNorm(x))            (SwiGLU: down(silu(gate(x)) * up(x)))
 //!   logits = Output(RMSNorm(x))
 //!
+//! Models that differ more (Gemma 3, Granite MoE, MiniCPM3) are loaded here too, but run in batch.rs.
+//!
 //! Read alongside Karpathy's llama2.c `forward()`; this is the same algorithm reading GGUF weights.
 
 use crate::gguf::{DType, Gguf, Result, Value};
 use crate::ops::{self, Weight, dequant_row, matmul, matmul_batch, matmul_fused, rmsnorm, softmax};
-use crate::quant::QVec;
+use crate::kv::{BLOCK, PagedKv};
+use crate::mla::Mla;
+use crate::quant::{QVec, q5_0_to_q8_0};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,33 @@ pub struct Config {
     pub norm_eps: f32,
     /// RoPE rotates dimension i with i + head_dim/2 ("NeoX" style, Qwen2) instead of adjacent pairs.
     pub neox: bool,
+    // The rest is for architectures beyond Llama and Qwen2. `batch_only`: one of them is in use, and
+    // only `forward_batch` knows how; `forward` and `forward_prefill` pass the work on to it.
+    pub batch_only: bool,
+    /// Fixed multipliers on the embeddings, each residual addition, attention scores and logits.
+    pub embd_scale: f32,
+    pub residual_scale: f32,
+    pub att_scale: f32,
+    pub logit_scale: f32,
+    /// Mixture of experts: how many there are, and how many each token uses (0 = ordinary layers).
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    /// Sliding-window attention: most layers see only this many recent positions (0 = all of them).
+    pub window: usize,
+    /// Gemma's feed-forward uses GELU where Llama's uses SiLU.
+    pub gelu: bool,
+    /// Floats per position in the K and V caches. Equal, except for MLA: the latent and the RoPE key.
+    pub kv_k_dim: usize,
+    pub kv_v_dim: usize,
+    /// Dimensions of a head's output. Only MiniCPM3's differ from `head_dim`.
+    pub value_dim: usize,
+}
+
+impl Config {
+    /// Gemma 3's pattern: five layers with a window, then one that sees everything.
+    pub(crate) fn windowed(&self, layer: usize) -> bool {
+        self.window > 0 && layer % 6 != 5
+    }
 }
 
 pub(crate) struct Layer<'a> {
@@ -42,6 +73,12 @@ pub(crate) struct Layer<'a> {
     pub(crate) w_down: Weight<'a>,
     /// Qwen2 adds a bias vector after the Q, K and V projections; Llama has none.
     pub(crate) qkv_bias: Option<[Vec<f32>; 3]>,
+    /// Scores the experts for a token. Then w_gate, w_up and w_down stack every expert's rows.
+    pub(crate) router: Option<Weight<'a>>,
+    /// Gemma 3: RMSNorm on each head's Q and K, and on the attention and feed-forward outputs.
+    pub(crate) qk_norm: Option<[Vec<f32>; 2]>,
+    pub(crate) post_norm: Option<[Vec<f32>; 2]>,
+    pub(crate) mla: Option<Mla<'a>>,
 }
 
 impl Layer<'_> {
@@ -62,17 +99,27 @@ pub struct Model<'a> {
     pub(crate) output: Weight<'a>,
     /// RoPE inverse frequency per dimension pair: theta^(-2i/head_dim) / freq_factor[i].
     pub(crate) rope_inv_freq: Vec<f32>,
+    /// Windowed layers may use their own, faster-turning frequencies.
+    pub(crate) rope_inv_freq_window: Vec<f32>,
 }
 
 /// Look up a 2-D weight and check its shape. GGUF dims are [cols, rows] (row length first).
 fn weight<'a>(g: &'a Gguf, name: &str, rows: usize, cols: usize) -> Result<Weight<'a>> {
+    weight_stack(g, name, rows, cols, 0)
+}
+
+/// Like `weight`. With `stack > 0`: a 3-D tensor of that many matrices, returned as one tall matrix.
+fn weight_stack<'a>(g: &'a Gguf, name: &str, rows: usize, cols: usize, stack: usize) -> Result<Weight<'a>> {
     let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let dims: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
-    if dims != [cols, rows] {
-        return Err(format!("{name}: shape {dims:?}, expected [{cols}, {rows}]").into());
+    let want = if stack > 0 { vec![cols, rows, stack] } else { vec![cols, rows] };
+    if dims != want {
+        return Err(format!("{name}: shape {dims:?}, expected {want:?}").into());
     }
+    let rows = rows * stack.max(1);
     let dtype = DType::from_ggml(t.ggml_type).map_err(|e| format!("{name}: {e}"))?;
-    Ok(Weight { dtype, rows, cols, row_bytes: dtype.bytes_for(cols)?, data: g.tensor_bytes(t)? })
+    let w = Weight { dtype, rows, cols, row_bytes: dtype.bytes_for(cols)?, data: g.tensor_bytes(t)? };
+    Ok(if dtype == DType::Q5_0 { q5_0_to_q8_0(&w) } else { w })
 }
 
 /// Load a 1-D tensor (norm weights) fully into f32. They're tiny and read every token.
@@ -90,8 +137,9 @@ impl<'a> Model<'a> {
     pub fn load(g: &'a Gguf) -> Result<Model<'a>> {
         let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("?");
         // Qwen2 is Llama plus Q/K/V biases and NeoX-style RoPE; the metadata keys use the arch name.
-        if arch != "llama" && arch != "qwen2" {
-            return Err(format!("architecture '{arch}' not supported (only 'llama' and 'qwen2')").into());
+        const SUPPORTED: [&str; 5] = ["llama", "qwen2", "granitemoe", "gemma3", "minicpm3"];
+        if !SUPPORTED.contains(&arch) {
+            return Err(format!("architecture '{arch}' not supported (only {SUPPORTED:?})").into());
         }
         let u = |k: &str| g.get_u64(&format!("{arch}.{k}")).map(|v| v as usize);
         let f = |k: &str, default: f32| g.get(&format!("{arch}.{k}")).and_then(Value::as_f32).unwrap_or(default);
@@ -108,34 +156,91 @@ impl<'a> Model<'a> {
             return Err("bad head configuration".into());
         }
         // ANCHOR_END: load_shapes
+        let n_layers = u("block_count")?;
+        // MLA caches a latent vector and a short RoPE key; `rot` = how many head dimensions are rotated.
+        let mla = u("attention.kv_lora_rank").ok().filter(|&r| r > 0);
+        let rot = if mla.is_some() { u("rope.dimension_count")? } else { head_dim };
+        if rot == 0 || rot % 2 != 0 || rot > head_dim {
+            return Err(format!("bad rope.dimension_count {rot}").into());
+        }
+        // MiniCPM3's constants aren't in its file; they are part of the architecture.
+        let mini = arch == "minicpm3";
         let cfg = Config {
             dim,
             hidden_dim: u("feed_forward_length")?,
-            n_layers: u("block_count")?,
+            n_layers,
             n_heads,
             n_kv_heads,
             head_dim,
             vocab_size,
-            max_ctx: u("context_length")?,
+            // Past its original context, a LongRoPE model needs other factors than the ones we load.
+            max_ctx: u("context_length")?.min(u("rope.scaling.original_context_length").unwrap_or(usize::MAX)),
             rope_theta: f("rope.freq_base", 10000.0),
             norm_eps: f("attention.layer_norm_rms_epsilon", 1e-5),
-            neox: arch == "qwen2",
+            neox: matches!(arch, "qwen2" | "gemma3" | "minicpm3"),
+            batch_only: !matches!(arch, "llama" | "qwen2"),
+            embd_scale: match arch {
+                "gemma3" => (dim as f32).sqrt(),
+                "minicpm3" => 12.0,
+                _ => f("embedding_scale", 1.0),
+            },
+            residual_scale: if mini { 1.4 / (n_layers as f32).sqrt() } else { f("residual_scale", 1.0) },
+            att_scale: f("attention.scale", 1.0 / (head_dim as f32).sqrt()),
+            logit_scale: if mini { 256.0 / dim as f32 } else { 1.0 / f("logit_scale", 1.0) },
+            n_experts: u("expert_count").unwrap_or(0),
+            n_experts_used: u("expert_used_count").unwrap_or(0),
+            window: u("attention.sliding_window").unwrap_or(0),
+            gelu: arch == "gemma3",
+            kv_k_dim: mla.unwrap_or(n_kv_heads * head_dim),
+            kv_v_dim: if mla.is_some() { rot } else { n_kv_heads * head_dim },
+            value_dim: if mla.is_some() { u("attention.value_length").unwrap_or(dim / n_heads) } else { head_dim },
         };
+        if cfg.n_experts_used > cfg.n_experts || (cfg.n_experts > 0 && cfg.n_experts_used == 0) {
+            return Err(format!("bad expert counts: {} of {}", cfg.n_experts_used, cfg.n_experts).into());
+        }
+        if !cfg.batch_only && (cfg.n_experts > 0 || mla.is_some()) {
+            return Err(format!("architecture '{arch}' with experts or latent attention is not supported").into());
+        }
 
         let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let n = |s: &str| format!("blk.{l}.{s}.weight");
+            let experts = cfg.n_experts;
+            let stacked = if experts > 0 { "_exps" } else { "" };
+            let ffn = |s: &str, rows, cols| weight_stack(g, &n(&format!("{s}{stacked}")), rows, cols, experts);
+            let pair = |a: &str, b: &str, len| -> Result<_> { Ok(Some([vector(g, &n(a), len)?, vector(g, &n(b), len)?])) };
+            let (wq, wk, wv, latent) = match mla {
+                None => (
+                    weight(g, &n("attn_q"), q_dim, dim)?,
+                    weight(g, &n("attn_k"), kv_dim, dim)?,
+                    weight(g, &n("attn_v"), kv_dim, dim)?,
+                    None,
+                ),
+                Some(rank) => {
+                    let q_rank = u("attention.q_lora_rank")?;
+                    let wv = weight(g, &n("attn_kv_b"), n_heads * (head_dim - rot + cfg.value_dim), rank)?;
+                    let mut up = vec![0f32; wv.rows * rank];
+                    up.par_chunks_exact_mut(rank).enumerate().for_each(|(i, r)| dequant_row(wv.dtype, wv.row(i), r));
+                    let m = Mla {
+                        q_down: weight(g, &n("attn_q_a"), q_rank, dim)?,
+                        q_norm: vector(g, &n("attn_q_a_norm"), q_rank)?,
+                        latent_norm: vector(g, &n("attn_kv_a_norm"), rank)?,
+                        up,
+                    };
+                    (weight(g, &n("attn_q_b"), q_dim, q_rank)?, weight(g, &n("attn_kv_a_mqa"), rank + rot, dim)?, wv, Some(m))
+                }
+            };
             layers.push(Layer {
                 attn_norm: vector(g, &n("attn_norm"), dim)?,
-                wq: weight(g, &n("attn_q"), q_dim, dim)?,
-                wk: weight(g, &n("attn_k"), kv_dim, dim)?,
-                wv: weight(g, &n("attn_v"), kv_dim, dim)?,
-                wo: weight(g, &n("attn_output"), dim, q_dim)?,
+                wq,
+                wk,
+                wv,
+                wo: weight(g, &n("attn_output"), dim, n_heads * cfg.value_dim)?,
                 ffn_norm: vector(g, &n("ffn_norm"), dim)?,
-                w_gate: weight(g, &n("ffn_gate"), cfg.hidden_dim, dim)?,
-                w_up: weight(g, &n("ffn_up"), cfg.hidden_dim, dim)?,
-                w_down: weight(g, &n("ffn_down"), dim, cfg.hidden_dim)?,
+                w_gate: ffn("ffn_gate", cfg.hidden_dim, dim)?,
+                w_up: ffn("ffn_up", cfg.hidden_dim, dim)?,
+                w_down: ffn("ffn_down", dim, cfg.hidden_dim)?,
                 qkv_bias: match g.tensor(&format!("blk.{l}.attn_q.bias")) {
                     Some(_) => Some([
                         vector(g, &format!("blk.{l}.attn_q.bias"), q_dim)?,
@@ -144,6 +249,10 @@ impl<'a> Model<'a> {
                     ]),
                     None => None,
                 },
+                router: if experts > 0 { Some(weight(g, &n("ffn_gate_inp"), experts, dim)?) } else { None },
+                qk_norm: if arch == "gemma3" { pair("attn_q_norm", "attn_k_norm", head_dim)? } else { None },
+                post_norm: if arch == "gemma3" { pair("post_attention_norm", "post_ffw_norm", dim)? } else { None },
+                mla: latent,
             });
         }
 
@@ -157,14 +266,23 @@ impl<'a> Model<'a> {
         // ANCHOR_END: tied
 
         // Llama 3.x stores per-frequency scaling factors ("rope_freqs") for long-context RoPE.
-        let factors = match g.tensor("rope_freqs.weight") {
-            Some(_) => vector(g, "rope_freqs.weight", head_dim / 2)?,
-            None => vec![1.0; head_dim / 2],
+        // LongRoPE models (MiniCPM3) have two sets; the short one is for contexts up to `max_ctx`.
+        let factors = match ["rope_freqs.weight", "rope_factors_short.weight"].into_iter().find(|n| g.tensor(n).is_some()) {
+            Some(name) => vector(g, name, rot / 2)?,
+            None => vec![1.0; rot / 2],
         };
-        let rope_inv_freq =
-            (0..head_dim / 2).map(|i| cfg.rope_theta.powf(-((2 * i) as f32) / head_dim as f32) / factors[i]).collect();
-
-        Ok(Model { out_norm: vector(g, "output_norm.weight", dim)?, cfg, tok_embd, layers, output, rope_inv_freq })
+        let freqs = |theta: f32| -> Vec<f32> {
+            (0..rot / 2).map(|i| theta.powf(-((2 * i) as f32) / rot as f32) / factors[i]).collect()
+        };
+        Ok(Model {
+            out_norm: vector(g, "output_norm.weight", dim)?,
+            rope_inv_freq: freqs(cfg.rope_theta),
+            rope_inv_freq_window: freqs(f("rope.freq_base_swa", if arch == "gemma3" { 10000.0 } else { cfg.rope_theta })),
+            cfg,
+            tok_embd,
+            layers,
+            output,
+        })
     }
 
     /// Bytes of weights streamed from memory for one decode step (every matrix once, plus one
@@ -173,7 +291,12 @@ impl<'a> Model<'a> {
         let layer: usize = self
             .layers
             .iter()
-            .map(|l| [l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down].iter().map(|w| w.data.len()).sum::<usize>())
+            .map(|l| {
+                let size = |ws: &[Weight]| ws.iter().map(|w| w.data.len()).sum::<usize>();
+                let ffn = size(&[l.w_gate, l.w_up, l.w_down]); // of all experts; a token reads only some
+                let ffn = if self.cfg.n_experts > 0 { ffn / self.cfg.n_experts * self.cfg.n_experts_used } else { ffn };
+                size(&[l.wq, l.wk, l.wv, l.wo]) + ffn
+            })
             .sum();
         layer + self.output.data.len() + self.tok_embd.row_bytes
     }
@@ -183,6 +306,9 @@ impl<'a> Model<'a> {
     // ANCHOR: forward
     pub fn forward<'s>(&self, s: &'s mut State, token: u32, pos: usize) -> &'s mut [f32] {
         let c = &self.cfg;
+        if c.batch_only {
+            return self.forward_paged(s, &[token], pos);
+        }
         let (hd, kv_dim) = (c.head_dim, c.n_kv_heads * c.head_dim);
         let kv_mul = c.n_heads / c.n_kv_heads; // query heads sharing one KV head (GQA)
         let scale = 1.0 / (hd as f32).sqrt();
@@ -266,6 +392,9 @@ impl<'a> Model<'a> {
         let kv_mul = c.n_heads / c.n_kv_heads;
         let scale = 1.0 / (hd as f32).sqrt();
         assert!(!tokens.is_empty() && start + tokens.len() <= s.ctx, "prefill beyond allocated context");
+        if c.batch_only {
+            return self.forward_paged(s, tokens, start);
+        }
 
         for (ci, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
             let n = chunk.len();
@@ -346,16 +475,36 @@ impl<'a> Model<'a> {
     }
     // ANCHOR_END: prefill
 
+    /// `forward_prefill` for the architectures only `forward_batch` knows: same contract, paged cache.
+    fn forward_paged<'s>(&self, s: &'s mut State, tokens: &[u32], start: usize) -> &'s mut [f32] {
+        assert!(start + tokens.len() <= s.ctx, "position beyond allocated context {}", s.ctx);
+        let (kv, blocks) = s.paged.as_mut().expect("State::new makes one for batch_only models");
+        for (i, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
+            let start = start + i * PREFILL_CHUNK;
+            let last = (i + 1) * PREFILL_CHUNK >= tokens.len();
+            let out = self.forward_batch(kv, &[crate::batch::Item { tokens: chunk, start, blocks, logits: last, images: &[] }]);
+            if last {
+                s.logits = out;
+            }
+        }
+        &mut s.logits
+    }
+
     /// Rotary position embedding: rotate each (even, odd) pair of a head's dimensions by an angle
     /// proportional to the position. The dot product q.k then depends only on the *relative* distance.
     /// GGUF's Llama converter permutes Q/K weights so adjacent pairs are rotated (llama.cpp "NORM" mode).
     // ANCHOR: rope
     pub(crate) fn rope(&self, v: &mut [f32], pos: usize) {
+        self.rope_with(&self.rope_inv_freq, v, pos);
+    }
+
+    /// `rope` with these frequencies. `v`: one or more vectors of 2 x `inv_freq.len()` dimensions each.
+    pub(crate) fn rope_with(&self, inv_freq: &[f32], v: &mut [f32], pos: usize) {
+        let half = inv_freq.len();
         if self.cfg.neox {
             // NeoX style: dimension i pairs with i + half (Qwen2's weights aren't permuted on conversion).
-            let half = self.cfg.head_dim / 2;
-            for head in v.chunks_exact_mut(self.cfg.head_dim) {
-                for (i, &inv) in self.rope_inv_freq.iter().enumerate() {
+            for head in v.chunks_exact_mut(2 * half) {
+                for (i, &inv) in inv_freq.iter().enumerate() {
                     let (sin, cos) = (pos as f32 * inv).sin_cos();
                     let (a, b) = (head[i], head[i + half]);
                     head[i] = a * cos - b * sin;
@@ -364,8 +513,8 @@ impl<'a> Model<'a> {
             }
             return;
         }
-        for head in v.chunks_exact_mut(self.cfg.head_dim) {
-            for (pair, &inv) in head.chunks_exact_mut(2).zip(&self.rope_inv_freq) {
+        for head in v.chunks_exact_mut(2 * half) {
+            for (pair, &inv) in head.chunks_exact_mut(2).zip(inv_freq) {
                 let (sin, cos) = (pos as f32 * inv).sin_cos();
                 let (a, b) = (pair[0], pair[1]);
                 pair[0] = a * cos - b * sin;
@@ -404,13 +553,21 @@ pub struct State {
     pub tokens: Vec<u32>,
     /// Scratch: the current matmul input quantized to int8 (see quant.rs).
     xq: QVec,
+    /// `batch_only` models use this instead of `key_cache` and `value_cache`: a paged cache, one sequence.
+    paged: Option<(PagedKv, Vec<u32>)>,
 }
 // ANCHOR_END: state
 
 impl State {
     pub fn new(c: &Config, ctx: usize) -> State {
         let ctx = ctx.min(c.max_ctx);
-        let kv = c.n_layers * ctx * c.n_kv_heads * c.head_dim;
+        let kv = if c.batch_only { 0 } else { c.n_layers * ctx * c.n_kv_heads * c.head_dim };
+        let paged = c.batch_only.then(|| {
+            let n = ctx.div_ceil(BLOCK);
+            let mut kv = PagedKv::for_model(n, c);
+            let blocks = (0..n).map(|_| kv.alloc().expect("sized just above")).collect();
+            (kv, blocks)
+        });
         State {
             ctx,
             x: vec![0.0; c.dim],
@@ -425,11 +582,12 @@ impl State {
             value_cache: vec![0.0; kv],
             tokens: Vec::new(),
             xq: QVec::default(),
+            paged,
         }
     }
 
     pub fn kv_cache_bytes(&self) -> usize {
-        (self.key_cache.len() + self.value_cache.len()) * 4
+        (self.key_cache.len() + self.value_cache.len()) * 4 + self.paged.as_ref().map_or(0, |(kv, _)| kv.bytes())
     }
 }
 

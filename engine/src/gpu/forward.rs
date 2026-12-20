@@ -225,8 +225,8 @@ pub struct GpuModel<'g, 'a> {
 impl<'g, 'a> GpuModel<'g, 'a> {
     pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize, mut opts: Opts) -> Result<GpuModel<'g, 'a>> {
         // shortcut: no shaders for Q/K/V biases or NeoX RoPE yet, so Qwen2 runs on the CPU only.
-        if model.cfg.neox || model.layers.iter().any(|l| l.qkv_bias.is_some()) {
-            return Err("the GPU backend supports Llama-architecture models only (no Qwen2 yet); use the CPU".into());
+        if model.cfg.batch_only || model.cfg.neox || model.layers.iter().any(|l| l.qkv_bias.is_some()) {
+            return Err("the GPU backend supports Llama-architecture models only (no Qwen2, Gemma, Granite MoE or MiniCPM3); use the CPU".into());
         }
         let c = model.cfg.clone();
         let ctx = ctx.min(c.max_ctx);

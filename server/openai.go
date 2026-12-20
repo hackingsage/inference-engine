@@ -118,7 +118,11 @@ func or[T any](p *T, def T) T {
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	arrived := time.Now()
 	s.requests.Add(1)
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // untrusted input: cap the body size
+	limit := int64(1 << 20) // untrusted input: cap the body size
+	if s.tmpl.images {
+		limit = 16 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var req ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -134,6 +138,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prompt, err := applyTemplate(s.tmpl, msgs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	images, err := engineImages(msgs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -180,6 +189,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		TopP:        or(req.TopP, 0.9),
 		Seed:        req.Seed,
 		JSON:        jsonMode,
+		Images:      images,
 	}
 	if tools != nil {
 		ereq.Prompt += tools.prefill
@@ -288,7 +298,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"object": "list",
-		"data":   []map[string]any{{"id": s.model, "object": "model", "owned_by": "local"}},
+		"data":   []map[string]any{{"id": s.model, "object": "model", "owned_by": "local", "vision": s.tmpl.images}}, // vision: our addition, for the chat page
 	})
 }
 

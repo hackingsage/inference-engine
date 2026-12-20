@@ -57,6 +57,13 @@ func (s *Server) buildContext(ctx context.Context, c *Conversation, facts []Memo
 	for _, m := range c.Messages[start:] {
 		msgs = append(msgs, Message{Role: m.Role, Content: historyText(m)})
 	}
+	// Only the latest picture is shown again: small models mix several up, and each takes time to read.
+	for i := len(c.Messages) - 1; i >= start && s.tmpl.images; i-- {
+		if c.Messages[i].Image != "" {
+			msgs[i-start+1].Images = []string{c.Messages[i].Image}
+			break
+		}
+	}
 	return msgs, nil
 }
 
@@ -238,12 +245,16 @@ func (s *Server) generate(ctx context.Context, msgs []Message, maxTokens int, te
 	if err != nil {
 		return "", Usage{}, err
 	}
+	images, err := engineImages(msgs)
+	if err != nil {
+		return "", Usage{}, err
+	}
 	release, err := s.gate.Acquire(ctx)
 	if err != nil {
 		return "", Usage{}, err
 	}
 	defer release()
-	ereq := EngineRequest{Prompt: prompt, MaxTokens: maxTokens, Temperature: temp, TopP: 0.9, JSON: jsonMode}
+	ereq := EngineRequest{Prompt: prompt, MaxTokens: maxTokens, Temperature: temp, TopP: 0.9, JSON: jsonMode, Images: images}
 	return s.run(ctx, time.Now(), ereq, newStopFilter(s.tmpl.stops), emit)
 }
 
@@ -342,14 +353,15 @@ func (s *Server) handleForget(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content     string   `json:"content"`
+		Image       string   `json:"image"` // data: URL
 		Regenerate  bool     `json:"regenerate"`
 		Tools       *bool    `json:"tools"`
 		Memory      *bool    `json:"memory"`
 		Temperature *float64 `json:"temperature"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+		writeError(w, http.StatusBadRequest, "invalid JSON, or larger than 4 MB")
 		return
 	}
 	c, err := s.store.Get(r.PathValue("id"))
@@ -371,12 +383,23 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "message must be 1-20000 characters")
 			return
 		}
+		if body.Image != "" { // check it now, so that a bad picture is never saved
+			if !s.tmpl.images {
+				writeError(w, http.StatusBadRequest, "this model can't read images")
+				return
+			}
+			if _, err := decodeImage(body.Image); err != nil {
+				writeError(w, http.StatusBadRequest, "image: "+err.Error())
+				return
+			}
+		}
 		if len(c.Messages) == 0 {
 			c.Title = titleFrom(content)
 		}
-		c.Messages = append(c.Messages, ChatMessage{Role: "user", Content: content, Created: time.Now()})
+		c.Messages = append(c.Messages, ChatMessage{Role: "user", Content: content, Image: body.Image, Created: time.Now()})
 	}
 	userMsg := c.Messages[len(c.Messages)-1].Content
+	hasImage := c.Messages[len(c.Messages)-1].Image != ""
 	if err := s.store.Save(c); err != nil {
 		s.storeErr(w, err)
 		return
@@ -412,7 +435,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var tool *ToolUse
-	if body.Tools == nil || *body.Tools {
+	if (body.Tools == nil || *body.Tools) && !hasImage { // the tool step can't see the picture
 		send(map[string]any{"type": "status", "text": "Thinking…"})
 		if tool, err = s.decideTool(ctx, userMsg); err != nil {
 			fail(err)

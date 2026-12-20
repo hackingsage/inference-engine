@@ -46,6 +46,14 @@
       <div class="dock">
         <button class="jump" id="jump" type="button" hidden>Jump to latest</button>
         <form class="composer" id="composer">
+          <div class="attached" id="attached" hidden>
+            <img id="attachedImg" alt="The picture you're about to send">
+            <button type="button" id="detach">Remove picture</button>
+          </div>
+          <input type="file" id="file" accept="image/*" hidden>
+          <button type="button" id="attach" class="attach" aria-label="Attach a picture" title="Attach a picture" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="4" width="15" height="12" rx="2"/><circle cx="7" cy="8.5" r="1.4"/><path d="M3 14.5l4.2-3.6 2.8 2.3 3-2.7 4 3.8"/></svg>
+          </button>
           <label for="input" class="visually-hidden">Message</label>
           <textarea id="input" rows="1" maxlength="20000" placeholder="Write a message" autocomplete="off"></textarea>
           <button type="submit" id="send" class="btn" disabled>Send</button>

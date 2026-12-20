@@ -2,7 +2,8 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const state = { convId: null, abort: null }; // abort: the running answer's AbortController, or null
+// abort: the running answer's AbortController, or null. image: the attached picture, as a data: URL.
+const state = { convId: null, abort: null, image: "" };
 const settings = JSON.parse(localStorage.getItem("chat-settings") || "{}");
 const opt = (k, d) => (settings[k] === undefined ? d : settings[k]);
 
@@ -74,11 +75,19 @@ function toolHTML(t) {
   return `<p class="tool"><span>${label}</span> ${input}<code>${esc(t.result)}</code></p>`;
 }
 
+function userBody(body, text, image) {
+  body.textContent = text;
+  if (!image) return;
+  const img = document.createElement("img");
+  img.src = image; img.alt = "Attached picture";
+  body.prepend(img);
+}
+
 function renderMessage(m, isLast) {
   const el = messageEl(m.role);
   const body = el.querySelector(".body");
   if (m.role === "user") {
-    body.textContent = m.content;
+    userBody(body, m.content, m.image);
     // Saved without an answer: the engine failed, or the page was closed too early.
     if (isLast) addActions(messageEl("assistant"), { note: "This message has no answer yet." });
     return el;
@@ -212,6 +221,7 @@ async function openConversation(id) {
 async function send({ regenerate = false, starter = "" } = {}) {
   const content = starter || $("input").value.trim();
   if (state.abort || (!regenerate && !content)) return;
+  const image = regenerate || starter ? "" : state.image;
   const abort = (state.abort = new AbortController());
   showBusy(true);
 
@@ -221,8 +231,8 @@ async function send({ regenerate = false, starter = "" } = {}) {
     if (last?.matches(".msg.assistant")) last.remove();
   } else {
     asked = messageEl("user");
-    asked.querySelector(".body").textContent = content;
-    if (!starter) { $("input").value = ""; onInput(); }
+    userBody(asked.querySelector(".body"), content, image);
+    if (!starter) { $("input").value = ""; onInput(); attach(""); }
   }
   thread.querySelectorAll(".unsent, .again, .timing").forEach((b) => b.remove()); // only the last answer has these
   const el = messageEl("assistant");
@@ -235,8 +245,8 @@ async function send({ regenerate = false, starter = "" } = {}) {
   const paint = () => { body.innerHTML = toolBlock + markdown(text); scrollDown(); };
   const timing = () => {
     if (!firstAt) return null;
-    const write = performance.now() - firstAt;
-    return { wait: firstAt - sentAt, write, rate: tokens > 1 ? (tokens - 1) / (write / 1000) : 0 };
+    const write = performance.now() - firstAt; // a few tokens arrive too close together to time
+    return { wait: firstAt - sentAt, write, rate: tokens >= 10 ? (tokens - 1) / (write / 1000) : 0 };
   };
   try {
     if (!state.convId) {
@@ -246,7 +256,7 @@ async function send({ regenerate = false, starter = "" } = {}) {
     }
     const r = await request(`/api/conversations/${state.convId}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content: regenerate ? "" : content, regenerate, tools: opt("tools", true), memory: opt("memory", true), temperature: opt("temp", 0.7) }),
+      body: JSON.stringify({ content: regenerate ? "" : content, image, regenerate, tools: opt("tools", true), memory: opt("memory", true), temperature: opt("temp", 0.7) }),
       signal: abort.signal,
     });
     accepted = true; // the server has saved the message: from here on "Try again" can repeat it
@@ -288,6 +298,7 @@ async function send({ regenerate = false, starter = "" } = {}) {
       addActions(el, { error: `Your message wasn't sent. ${e.message}`, regenerate: false });
       $("input").value = [content, $("input").value].filter(Boolean).join("\n\n"); // keep what was typed since
       onInput();
+      if (image && !state.image) attach(image);
     }
     checkEngine();
   } finally {
@@ -303,6 +314,31 @@ function showBusy(b) {
   $("engine").classList.toggle("working", b);
   $("send").hidden = b;
   $("stop").hidden = !b;
+}
+
+// ---------------------------------------------------------------- pictures
+function attach(dataURL) {
+  state.image = dataURL;
+  $("attached").hidden = !dataURL;
+  if (dataURL) $("attachedImg").src = dataURL;
+  else $("attachedImg").removeAttribute("src");
+}
+
+// Shrink to at most 1024 pixels a side: the model sees 512, and phone photos are many megabytes.
+async function attachFile(file) {
+  if (!file?.type.startsWith("image/") || $("attach").hidden) return;
+  try {
+    const bmp = await createImageBitmap(file);
+    const k = Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(bmp.width * k));
+    c.height = Math.max(1, Math.round(bmp.height * k));
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); // JPEG has no see-through pixels
+    g.drawImage(bmp, 0, 0, c.width, c.height);
+    attach(c.toDataURL("image/jpeg", 0.9));
+    $("input").focus();
+  } catch { alert("This file can't be opened as a picture."); }
 }
 
 function onInput() {
@@ -369,6 +405,20 @@ $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 $("input").addEventListener("input", onInput);
+$("attach").onclick = () => $("file").click();
+$("file").onchange = (e) => { attachFile(e.target.files[0]); e.target.value = ""; };
+$("detach").onclick = () => { attach(""); $("input").focus(); };
+$("input").addEventListener("paste", (e) => {
+  const file = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
+  if (file && !$("attach").hidden) { e.preventDefault(); attachFile(file); }
+});
+for (const type of ["dragover", "drop"]) {
+  document.addEventListener(type, (e) => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault(); // otherwise the browser leaves the page to show the file
+    if (type === "drop") attachFile(e.dataTransfer.files[0]);
+  });
+}
 $("stop").onclick = () => { state.abort?.abort(); $("input").focus(); };
 $("jump").onclick = () => scrollDown(true);
 $("newChat").onclick = () => go("");
@@ -387,8 +437,9 @@ window.addEventListener("hashchange", () => openConversation(location.hash.slice
 
 async function start() {
   loadList();
-  const id = await api("/v1/models").then((m) => m.data[0].id, () => "local");
-  if (id !== "local") modelName = id; // "local" is the gateway's default, not a name
+  const model = await api("/v1/models").then((m) => m.data[0], () => ({ id: "local" }));
+  if (model.id !== "local") modelName = model.id; // "local" is the gateway's default, not a name
+  $("attach").hidden = !model.vision;
   checkEngine();
 }
 

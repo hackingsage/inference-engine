@@ -85,6 +85,7 @@ pub enum DType {
     Q8_0,
     /// 32 weights per block: f16 scale `d` + 16 bytes of 4-bit values. weight = d * (q - 8)
     Q4_0,
+    Q5_0,
     /// 256-weight super-blocks of 8 sub-blocks, 6-bit scales and mins: ~4.5 bits per weight.
     Q4_K,
     /// 256-weight super-blocks of 16 sub-blocks, 6-bit values: ~6.6 bits per weight.
@@ -98,6 +99,7 @@ impl DType {
             0 => DType::F32,
             1 => DType::F16,
             2 => DType::Q4_0,
+            6 => DType::Q5_0,
             8 => DType::Q8_0,
             12 => DType::Q4_K,
             14 => DType::Q6_K,
@@ -113,6 +115,7 @@ impl DType {
             DType::F16 | DType::BF16 => (1, 2),
             DType::Q8_0 => (32, 34),
             DType::Q4_0 => (32, 18),
+            DType::Q5_0 => (32, 22),
             DType::Q4_K => (256, 144),
             DType::Q6_K => (256, 210),
         }

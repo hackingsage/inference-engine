@@ -22,6 +22,8 @@ type ChatMessage struct {
 	Role    string    `json:"role"` // "user" | "assistant"
 	Content string    `json:"content"`
 	Created time.Time `json:"created"`
+	// A picture the user attached, as a data: URL.
+	Image string `json:"image,omitempty"`
 	// Tool the assistant used before answering, shown in the UI and given back to the model as context.
 	Tool *ToolUse `json:"tool,omitempty"`
 	// The answer was cut off by the user pressing stop.

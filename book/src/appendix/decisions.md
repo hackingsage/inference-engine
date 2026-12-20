@@ -67,9 +67,9 @@ understand fully.
 quantization). *llama2.c `.bin`* (simplest of all, toy models only). *ONNX* (graph format, a whole
 different engine design).
 
-**Consequences / known gaps.** Not supported yet: K-quants (Q4_K_M is the most popular download), so
-the official SmolLM2-1.7B GGUF won't load. Also missing: SentencePiece tokenizers, Llama 3's exact
-pre-tokenizer regex, and Qwen2 (Q/K/V biases). Each is a journey exercise.
+**Consequences.** The first version couldn't read K-quants, SentencePiece tokenizers, Llama 3's pre-tokenizer or
+Qwen2. All of these came later, and so did Gemma 3, Granite MoE, MiniCPM3 and SmolVLM (Part VII). GGUF itself never
+had to be reconsidered.
 
 ---
 

@@ -33,6 +33,10 @@ Terms in the order you'll usually meet them. The chapter where each is explained
 | **Causal mask** | Prevents attending to future tokens. Implicit in token-by-token decoding. [Transformer] |
 | **FFN / SwiGLU** | The per-token feed-forward network with a gated SiLU activation. [Transformer] |
 | **Logits** | Raw scores for every vocabulary token, before softmax. [Transformer, Sampling] |
+| **Mixture of experts (MoE)** | Many small FFNs per layer; a router picks a few for each token. [Mixture of Experts] |
+| **Sliding-window attention** | A layer sees only the most recent positions. [Attention That Scales] |
+| **MLA** | Multi-head latent attention: cache one short vector per token instead of every head's K and V. [Attention That Scales] |
+| **Vision encoder** | A transformer that turns a picture into vectors the language model can read. [Teaching It to See] |
 | **Tied embeddings** | Reusing the input embedding table as the output matrix. [Transformer] |
 | **Softmax** | Turns scores into probabilities: exp, then normalize. [Kernels] |
 | **Greedy decoding** | Always pick the highest-scoring token (temperature 0). [Sampling] |

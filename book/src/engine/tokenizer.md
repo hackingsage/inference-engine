@@ -274,7 +274,7 @@ would probably have missed.
 >
 > - **SentencePiece** (Llama 2, TinyLlama, Gemma): works on Unicode characters with byte fallback,
 >   marks spaces with `▁`, and can use a *unigram* model (pick the most probable segmentation)
->   instead of merges. Our engine refuses these files; supporting them is an exercise.
+>   instead of merges. Our engine reads the merging kind: see [Attention That Scales](../advanced/attention-scales.md).
 > - **tiktoken** (OpenAI, and Llama 3): the same byte-level BPE idea with a different regex and a
 >   faster merge algorithm. Llama 3's regex also groups digits in threes and handles contractions
 >   case-insensitively.

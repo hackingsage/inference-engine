@@ -5,6 +5,10 @@
 //! int8 x int8 -> int32: 4x more values per SIMD register than f32, and no conversions.
 //! Formats follow llama.cpp's ggml-quants.c exactly, because the bytes come from GGUF files.
 
+use rayon::prelude::*;
+
+use crate::gguf::DType;
+use crate::ops::Weight;
 use crate::ops::f16_to_f32;
 use crate::threadpool::{self, SharedMut};
 
@@ -76,6 +80,60 @@ fn quantize_into(x: &[f32], d: &mut [f32], sum: &mut [i32], qs: &mut [i8]) {
         d[b] = db;
         sum[b] = s;
     }
+}
+
+/// f32 -> f16, rounding to nearest. For block scales: no NaN or infinity expected.
+fn f32_to_f16(x: f32) -> u16 {
+    let sign = ((x.to_bits() >> 16) & 0x8000) as u16;
+    let x = x.abs();
+    if x < 6.103_515_6e-5 {
+        return sign | (x * 16_777_216.0).round() as u16; // subnormal: a multiple of 2^-24
+    }
+    let b = x.to_bits() + 0x1000; // add half of the last kept bit, then cut off 13 mantissa bits
+    sign | (((b >> 23) as i32 - 112).clamp(0, 31) << 10) as u16 | ((b >> 13) & 0x3ff) as u16
+}
+
+/// A float matrix in Q8_0, the format our fastest kernels read. `cols` must be a multiple of 32.
+/// The weight lives as long as the process, like the memory-mapped ones do in practice.
+pub fn to_q8_0(x: &[f32], cols: usize) -> Weight<'static> {
+    assert!(cols % QK == 0 && x.len() % cols == 0);
+    let data: Vec<u8> = x
+        .par_chunks_exact(QK)
+        .flat_map_iter(|xs| {
+            let d = xs.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let q = xs.iter().map(move |v| (v * inv).round() as i8 as u8);
+            f32_to_f16(d).to_le_bytes().into_iter().chain(q)
+        })
+        .collect();
+    q8_0_weight(data, x.len() / cols, cols)
+}
+
+// ANCHOR: q5_0
+/// Q5_0 -> Q8_0, exactly. A Q5_0 block is an f16 scale and 32 five-bit numbers (the fifth bits are
+/// stored apart), each meaning scale * (number - 16). Those fit in int8 with the same scale, so nothing
+/// is lost, and the Q8_0 kernels can be used as they are. The price: 34 bytes per block instead of 22.
+pub fn q5_0_to_q8_0(w: &Weight) -> Weight<'static> {
+    let data = w
+        .data
+        .par_chunks_exact(22)
+        .flat_map_iter(|b| [b[0], b[1]].into_iter().chain(q5_0_ints(b).map(|q| q as u8)))
+        .collect();
+    q8_0_weight(data, w.rows, w.cols)
+}
+
+/// The 32 numbers of one Q5_0 block, already minus 16.
+pub fn q5_0_ints(b: &[u8]) -> impl Iterator<Item = i8> + '_ {
+    let fifth = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    (0..QK).map(move |j| {
+        let low = if j < 16 { b[6 + j] & 15 } else { b[6 + j - 16] >> 4 };
+        (low | ((fifth >> j & 1) as u8) << 4) as i8 - 16
+    })
+}
+// ANCHOR_END: q5_0
+
+fn q8_0_weight(data: Vec<u8>, rows: usize, cols: usize) -> Weight<'static> {
+    Weight { dtype: DType::Q8_0, rows, cols, row_bytes: cols / QK * 34, data: Box::leak(data.into_boxed_slice()) }
 }
 
 #[derive(Clone, Copy)]

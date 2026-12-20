@@ -175,7 +175,7 @@ func prepareTools(req *ChatRequest) ([]Message, *toolSession, error) {
 				out = append(out, Message{Role: "user", Content: block})
 			}
 		default:
-			out = append(out, Message{Role: m.Role, Content: m.Content})
+			out = append(out, Message{Role: m.Role, Content: m.Content, Images: m.Images})
 		}
 	}
 	return out, ts, nil

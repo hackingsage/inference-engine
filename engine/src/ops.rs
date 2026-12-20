@@ -71,6 +71,12 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 // ANCHOR: dot_row
 pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
     match dtype {
+        // Only for reading files: model.rs converts Q5_0 to Q8_0 when it loads a weight.
+        DType::Q5_0 => {
+            let mut full = vec![0f32; x.len()];
+            dequant_row(dtype, row, &mut full);
+            dot(&full, x)
+        }
         DType::F32 => {
             let mut acc = [0f32; 8];
             for (i, (b, xv)) in row.chunks_exact(4).zip(x).enumerate() {
@@ -137,6 +143,12 @@ pub fn dot_row(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
 /// Expand one stored row to f32 (used for embedding lookup and small norm vectors).
 pub fn dequant_row(dtype: DType, row: &[u8], out: &mut [f32]) {
     match dtype {
+        DType::Q5_0 => {
+            for (o, b) in out.chunks_exact_mut(32).zip(row.chunks_exact(22)) {
+                let d = f16_to_f32(le16(b));
+                o.iter_mut().zip(quant::q5_0_ints(b)).for_each(|(o, q)| *o = d * q as f32);
+            }
+        }
         DType::F32 => {
             for (o, b) in out.iter_mut().zip(row.chunks_exact(4)) {
                 *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -215,7 +227,7 @@ impl Kernels {
             DType::Q4_0 => Some(q[1]),
             DType::Q4_K => Some(q[2]),
             DType::Q6_K => Some(q[3]),
-            DType::F32 | DType::F16 | DType::BF16 => None,
+            DType::Q5_0 | DType::F32 | DType::F16 | DType::BF16 => None,
         }
     }
 
@@ -598,7 +610,11 @@ pub fn silu(x: f32) -> f32 {
 /// gate = silu(gate) * up, elementwise. One `exp` per element: 8192 per layer per token on the
 /// 1.7B model, ~200k per decode step, which is worth spreading across the pool when there are many.
 pub fn swiglu(gate: &mut [f32], up: &[f32]) {
-    let f = |g: &mut [f32], u: &[f32]| g.iter_mut().zip(u).for_each(|(g, u)| *g = silu(*g) * u);
+    gated(gate, up, silu)
+}
+
+fn gated(gate: &mut [f32], up: &[f32], act: impl Fn(f32) -> f32 + Sync) {
+    let f = |g: &mut [f32], u: &[f32]| g.iter_mut().zip(u).for_each(|(g, u)| *g = act(*g) * u);
     const CHUNK: usize = 2048;
     if gate.len() < 2 * CHUNK {
         return f(gate, up);
@@ -606,6 +622,15 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     threadpool::for_each_chunk(gate, CHUNK, |i, g| f(g, &up[i * CHUNK..]));
 }
 // ANCHOR_END: swiglu
+
+/// Gemma's `swiglu`: GELU (its tanh approximation) instead of SiLU.
+pub fn geglu(gate: &mut [f32], up: &[f32]) {
+    gated(gate, up, gelu)
+}
+
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh())
+}
 
 #[cfg(test)]
 mod tests {
