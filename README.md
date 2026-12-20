@@ -107,6 +107,12 @@ python -m agent "Read notes.txt" --workspace agent\evals\workspace --trace run.j
 python -m agent "Count the words in: hello big world" --mcp "python agent/examples/mcp_echo_server.py"   # MCP tools
 ```
 
+## Contributing
+
+This is a learning project, and contributing is a good way to learn from it. [CONTRIBUTING.md](CONTRIBUTING.md) shows
+how to start. Each [open issue](https://github.com/hackingsage/inference-engine/issues) says what it teaches, where
+to begin and when it's done.
+
 ## Tests
 
 ```powershell
