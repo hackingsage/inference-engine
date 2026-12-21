@@ -32,6 +32,7 @@ func main() {
 	apiKeys := flag.String("api-keys", os.Getenv("IE_API_KEYS"), "comma-separated bearer API keys, default $IE_API_KEYS (empty: no auth)")
 	rateLimit := flag.Float64("rate-limit", 0, "requests/second per API key (per client IP without keys); 0 = unlimited")
 	rateBurst := flag.Int("rate-burst", 10, "burst size for -rate-limit")
+	flag.IntVar(&imageSide, "image-side", imageSide, "pixels a side the vision model expects: 512 for SmolVLM, 384 for SmolVLM2 2.2B")
 	flag.Parse()
 	startExporter("gateway") // OTLP span export if OTEL_EXPORTER_OTLP_ENDPOINT is set
 

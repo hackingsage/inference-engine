@@ -118,12 +118,61 @@ Keep your expectations modest. This is a 500M model. It names simple shapes, col
 own chat page "a chat window with a question about the use of a computer", which is fair. Asked for shapes *and*
 colours, it sometimes answers only with colours.
 
+## A bigger model, with awkward sizes
+
+SmolVLM2 2.2B works the same way, but its sizes broke two assumptions in our code:
+
+- Its pictures are 384 pixels wide and its patches 14. That's 27.4 patches, so 27 are used and the last 6 pixels are
+  ignored. Our check divided *pixels* and refused the model. It should have divided patches.
+- One of its layers is 4304 numbers wide, and Q8_0 packs 32 numbers per block. `widen` fills each row up to 4320 with
+  zeros, in the weights and in the input. Zero times zero adds nothing, so the result is the same.
+
+The colour wheel test covers this model too: the largest difference from llama.cpp is 0.09, on values up to 5.6.
+
+It's a lot better. Shown our chat page, it answered "The app on this screen is Local Chat, and the user can write a
+message to start a new chat". It read the name off a screenshot squeezed to 384 pixels.
+
+### Sharing the work with the GPU
+
+With `--gpu 1`, the [GPU reads prompts](gpu-batched.md#putting-it-in-the-server), but it gets token ids and has no way to
+receive a picture. So the prompt is split: the GPU reads the text before the picture, the CPU reads the picture's
+positions, and the GPU goes on with the text behind it.
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> Before the GPU can continue behind the picture, what does it need that it doesn't have?
+
+The picture's keys and values, which the CPU computed. The GPU's side already copies in whatever it's missing, for prompts
+whose beginning was cached on the CPU. So this case came for free. The test `gpu_carries_on_after_a_picture` checks it.
+
+Time to the first word, median of three runs each. The laptop was *not* idle: a browser and another program were using two
+to four of its cores.
+
+| | CPU only | `--gpu 1` |
+|---|---|---|
+| A picture and a short question | 6.2 s | 6.3 s |
+| A picture and a 350-token text | 12.1 s | **6.9 s** |
+| Another question about the same picture | 0.4 s | 0.4 s |
+
+The GPU helps with the text, not with the picture. Reading that is still the CPU's job, and it's slow: 2.7 s on a cool, quiet
+laptop, and 4 to 7 s on a hot, busy one.
+
+> [!WARNING]
+> **Common mistake: timing on a cool machine and promising that number**
+>
+> I first measured this encoder at 2.6 s, and the full program then took almost twice as long. Nothing was wrong with
+> either number. A laptop slows down when it's hot, and a program that watches a game will never run on an idle machine.
+> Measure under the conditions you'll really have.
+
 > [!NOTE]
 > **What could be different**
 >
 > - **Tiles.** The original also cuts a large picture into up to 16 zoomed-in tiles, so it can read small text.
 >   Each one is another run of the encoder: up to 20 seconds per picture here. We use only the overall view.
-> - **The GPU.** An encoder is all big matrix products, exactly what [GPU prefill](gpu-batched.md) is good at.
+> - **The encoder on the GPU.** It's all big matrix products, exactly what a GPU is good at. In the same busy conditions,
+>   llama.cpp needed about 3.1 s per picture for the 2.2B model on the CPU and **0.7 to 1.1 s** on this laptop's GPU. It's the
+>   best improvement left in this chapter.
 > - **Other encoders.** Gemma 3's larger models average neighbouring patches instead of joining them. Qwen2.5-VL
 >   takes pictures in any shape.
 

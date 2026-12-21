@@ -324,7 +324,7 @@ function attach(dataURL) {
   else $("attachedImg").removeAttribute("src");
 }
 
-// Shrink to at most 1024 pixels a side: the model sees 512, and phone photos are many megabytes.
+// Shrink to at most 1024 pixels a side: the model sees at most 512, and phone photos are many megabytes.
 async function attachFile(file) {
   if (!file?.type.startsWith("image/") || $("attach").hidden) return;
   try {

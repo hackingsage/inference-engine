@@ -120,6 +120,8 @@ to begin and when it's done.
 cd server; go run . -template smolvlm     # then open http://127.0.0.1:8080/ and attach a picture
 ```
 
+SmolVLM2 2.2B sees much better. Use its two files instead, and start the gateway with `-template smolvlm -image-side 384`.
+
 Other models need their own `-template`: `chatml` (SmolLM2, Qwen2.5, MiniCPM3), `llama3`, `gemma`, `granite`.
 
 ## Tests

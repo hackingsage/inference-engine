@@ -100,4 +100,51 @@ mod tests {
             assert_eq!(argmax(&gpu), argmax(&cpu));
         }
     }
+
+    /// Text, picture, text: the GPU reads both texts, the CPU the picture in between. For the second text
+    /// the GPU must first be given the picture's K and V. Same prediction as the CPU doing everything.
+    #[test]
+    #[ignore]
+    fn gpu_carries_on_after_a_picture() {
+        let dir = std::path::Path::new("../models");
+        let (text, eyes) = (dir.join("SmolVLM2-2.2B-Instruct-Q4_K_M.gguf"), dir.join("mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf"));
+        let gpu = match Gpu::new() {
+            Ok(g) if text.exists() && eyes.exists() => g,
+            _ => return eprintln!("skipping: needs a Vulkan device and SmolVLM2 2.2B"),
+        };
+        let (g, e) = (Gguf::open(&text).unwrap(), Gguf::open(&eyes).unwrap());
+        let model = Model::load(&g).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
+        let v = crate::vision::Vision::load(&e).unwrap();
+        // Left half red, right half blue.
+        let rgb: Vec<u8> = (0..v.size * v.size).flat_map(|i| if i % v.size < v.size / 2 { [220, 30, 30] } else { [30, 30, 220] }).collect();
+        let prompt = format!(
+            "<|im_start|>User:{}<image>{}Which two colors are in the picture?<end_of_utterance>\nAssistant:",
+            "You are looking at a screen with a friend. ".repeat(20),
+            "They have been talking about games all evening. ".repeat(20)
+        );
+        let (ids, images) = crate::vision::splice(&v, &tok, &prompt, &[rgb]).unwrap();
+        let (from, to, last) = (images[0].at, images[0].at + v.tokens(), ids.len() - 1);
+        assert!(from > 128 && last - to > 128, "both texts need more than one chunk: {from}, {}", last - to);
+
+        let mut pre = GpuPrefill::new(&gpu, &model, 1024).unwrap();
+        let mut kv = PagedKv::for_model(2 * ids.len().div_ceil(BLOCK), &model.cfg);
+        let [a, b] = [(); 2].map(|_| (0..ids.len().div_ceil(BLOCK)).map(|_| kv.alloc().unwrap()).collect::<Vec<_>>());
+        let mut done = 0;
+        while done < from {
+            done += pre.prefill(&mut kv, &ids[..from], done, &a).unwrap();
+        }
+        model.forward_batch(&mut kv, &[Item { tokens: &ids[from..to], start: from, blocks: &a, logits: false, images: &images }]);
+        done = to;
+        while done < last {
+            done += pre.prefill(&mut kv, &ids[..last], done, &a).unwrap();
+        }
+        let mut finish = |blocks: &[u32], start: usize| {
+            model.forward_batch(&mut kv, &[Item { tokens: &ids[start..], start, blocks, logits: true, images: &images }])
+        };
+        let (shared, cpu) = (finish(&a, last), finish(&b, 0));
+        eprintln!("{from} + {} + {} tokens: max rel diff {:.2e}, next {:?}", to - from, last - to, rel_err(&shared, &cpu), tok.token_text(argmax(&shared)));
+        assert!(rel_err(&shared, &cpu) < 8e-2);
+        assert_eq!(argmax(&shared), argmax(&cpu));
+    }
 }

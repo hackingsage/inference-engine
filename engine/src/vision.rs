@@ -4,6 +4,7 @@
 //! The weights come in a second GGUF file ("mmproj"). Supported: SigLIP encoders with the Idefics3
 //! projector, which is what SmolVLM uses.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -88,9 +89,20 @@ impl Norm {
     }
 }
 
+/// `x` is rows of `cols` numbers. Zeros at the end of each row make it `wide`: Q8_0 packs 32 numbers per block.
+fn widen(x: &[f32], cols: usize, wide: usize) -> Cow<'_, [f32]> {
+    if cols == wide {
+        return Cow::Borrowed(x);
+    }
+    let mut out = vec![0f32; x.len() / cols * wide];
+    out.chunks_exact_mut(wide).zip(x.chunks_exact(cols)).for_each(|(o, x)| o[..cols].copy_from_slice(x));
+    Cow::Owned(out)
+}
+
 impl Linear {
     fn load(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Linear> {
-        let w = to_q8_0(&floats(g, &format!("{name}.weight"), &[cols, rows])?, cols);
+        let wide = cols.next_multiple_of(32);
+        let w = to_q8_0(&widen(&floats(g, &format!("{name}.weight"), &[cols, rows])?, cols, wide), wide);
         Ok(Linear { w, b: floats(g, &format!("{name}.bias"), &[rows])? })
     }
 
@@ -100,8 +112,9 @@ impl Linear {
 
     fn apply(&self, x: &[f32], n: usize) -> Vec<f32> {
         let (mut xq, mut out) = (QVec::default(), vec![0f32; n * self.w.rows]);
-        xq.quantize(x);
-        matmul_batch(&mut out, &self.w, x, &xq, n);
+        let x = widen(x, x.len() / n, self.w.cols);
+        xq.quantize(&x);
+        matmul_batch(&mut out, &self.w, &x, &xq, n);
         self.add_bias(&mut out);
         out
     }
@@ -116,7 +129,8 @@ impl Vision {
         let u = |k: &str| g.get_u64(&format!("clip.vision.{k}")).map(|v| v as usize);
         let (size, patch, dim) = (u("image_size")?, u("patch_size")?, u("embedding_length")?);
         let (heads, hidden, merge) = (u("attention.head_count")?, u("feed_forward_length")?, u("projector.scale_factor")?);
-        if patch == 0 || merge == 0 || heads == 0 || size % (patch * merge) != 0 || dim % heads != 0 || dim % 32 != 0 || hidden % 32 != 0 {
+        // Pixels left over at the edge (384 = 27 x 14 + 6) are ignored, as in training.
+        if patch == 0 || merge == 0 || heads == 0 || size < patch * merge || (size / patch) % merge != 0 || dim % heads != 0 || dim % 32 != 0 {
             return Err("bad vision configuration".into());
         }
         let out_dim = u("projection_dim")?;
@@ -277,7 +291,7 @@ pub fn splice(v: &Vision, tok: &Tokenizer, prompt: &str, pictures: &[Vec<u8>]) -
             continue;
         }
         let rgb = next.next().expect("counted above");
-        // shortcut: one 512 x 512 view of the whole picture. The original also adds up to 16 zoomed-in
+        // shortcut: one view of the whole picture, squeezed to `size`. The original also adds up to 16 zoomed-in
         // tiles, which small print needs; each tile costs another run of the encoder.
         ids.extend([edge, global]);
         let mut h = crate::kv::chain_hash(0, &rgb.chunks(4).map(|c| c.iter().fold(0, |a, &b| a << 8 | b as u32)).collect::<Vec<_>>());
@@ -292,7 +306,7 @@ pub fn splice(v: &Vision, tok: &Tokenizer, prompt: &str, pictures: &[Vec<u8>]) -
 }
 
 /// Set in the ids of picture positions. No vocabulary is this large.
-const IMAGE_ID: u32 = 1 << 31;
+pub const IMAGE_ID: u32 = 1 << 31;
 // ANCHOR_END: splice
 
 /// Reads a binary PPM ("P6") file, the simplest image format there is. The gateway sends raw pixels
@@ -322,6 +336,24 @@ pub fn read_ppm(bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SmolVLM2 2.2B has layers 4304 wide, which is not a multiple of 32.
+    #[test]
+    fn linear_takes_any_width() {
+        let (rows, cols, n) = (16, 4304, 3);
+        let num = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 50.0;
+        let w: Vec<f32> = (0..rows * cols).map(num).collect();
+        let x: Vec<f32> = (0..n * cols).map(|i| num(i * 7 + 3)).collect();
+        let wide = cols.next_multiple_of(32);
+        let l = Linear { w: to_q8_0(&widen(&w, cols, wide), wide), b: vec![0.5; rows] };
+        let out = l.apply(&x, n);
+        for t in 0..n {
+            for r in 0..rows {
+                let want = 0.5 + w[r * cols..][..cols].iter().zip(&x[t * cols..]).map(|(a, b)| a * b).sum::<f32>();
+                assert!((out[t * rows + r] - want).abs() < 2.0, "{} vs {want}", out[t * rows + r]);
+            }
+        }
+    }
 
     #[test]
     fn ppm_reader_checks_the_size() {
@@ -361,11 +393,39 @@ mod tests {
     /// axes, colours or patches can't go unnoticed.
     #[test]
     fn encoder_matches_llamacpp() {
-        let path = std::path::Path::new("../models/mmproj-SmolVLM-500M-Instruct-f16.gguf");
+        // First and last three values of rows 0, 1, 2, 61, 62, 63, then the sum of everything.
+        let want = [
+            (0, [4.4142, 2.7471, -1.3334, 7.7013, -0.7292, 1.4693]),
+            (1, [0.9281, -1.4524, 4.4193, 4.4545, -0.1066, 2.3377]),
+            (2, [-1.2438, 2.8951, 3.0214, 8.5659, 1.2789, 1.1754]),
+            (61, [0.8030, -0.8164, 1.9880, 4.8849, -1.5886, 3.4593]),
+            (62, [1.4115, 1.5262, 1.0845, 3.6948, -2.4786, -0.8782]),
+            (63, [-5.8799, 6.3952, -1.2594, 12.1967, -9.7891, 2.2402]),
+        ];
+        colour_wheel("mmproj-SmolVLM-500M-Instruct-f16.gguf", want, -9626.4);
+    }
+
+    /// The same for the bigger model's sizes: 384 pixels, 27 patches a side with 6 pixels left over, layers
+    /// 4304 wide, 81 tokens. Reference: `-n 384`.
+    #[test]
+    fn big_encoder_matches_llamacpp() {
+        let want = [
+            (0, [-0.8872, -1.5146, -2.2823, 1.6220, -0.0266, -1.3017]),
+            (1, [-2.2409, -1.3551, -3.2376, 3.3524, 0.0533, 0.9783]),
+            (2, [-3.5876, -3.4781, -0.9782, 1.2896, 1.8132, 0.5525]),
+            (78, [-0.7351, -0.4517, -0.5326, 0.3603, -0.1845, -0.3325]),
+            (79, [-0.6867, -0.5668, -0.3945, 0.1168, -0.1812, -0.0351]),
+            (80, [2.1244, -1.1454, -3.2826, -5.5625, 0.1057, -1.1642]),
+        ];
+        colour_wheel("mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf", want, 2197.4);
+    }
+
+    fn colour_wheel(file: &str, want: [(usize, [f32; 6]); 6], want_sum: f32) {
+        let path = std::path::Path::new("../models").join(file);
         if !path.exists() {
             return eprintln!("skipping: {} not found", path.display());
         }
-        let v = Vision::load(&Gguf::open(path).unwrap()).unwrap();
+        let v = Vision::load(&Gguf::open(&path).unwrap()).unwrap();
         let (n, c) = (v.size, v.size as f32 / 2.0);
         let mut pixels = Vec::with_capacity(n * n * 3);
         for i in 0..n * n {
@@ -385,15 +445,6 @@ mod tests {
         }
         let out = v.encode_pixels(&pixels);
         assert_eq!(out.len(), v.tokens() * v.out_dim);
-        // First and last three values of rows 0, 1, 2, 61, 62, 63.
-        let want = [
-            (0, [4.4142, 2.7471, -1.3334, 7.7013, -0.7292, 1.4693]),
-            (1, [0.9281, -1.4524, 4.4193, 4.4545, -0.1066, 2.3377]),
-            (2, [-1.2438, 2.8951, 3.0214, 8.5659, 1.2789, 1.1754]),
-            (61, [0.8030, -0.8164, 1.9880, 4.8849, -1.5886, 3.4593]),
-            (62, [1.4115, 1.5262, 1.0845, 3.6948, -2.4786, -0.8782]),
-            (63, [-5.8799, 6.3952, -1.2594, 12.1967, -9.7891, 2.2402]),
-        ];
         let mut worst = 0f32;
         for (row, w) in want {
             let r = &out[row * v.out_dim..][..v.out_dim];
@@ -402,9 +453,9 @@ mod tests {
             }
         }
         let sum: f32 = out.iter().sum();
-        eprintln!("largest difference {worst:.3}, sum {sum:.0} (llama.cpp: -9626)");
+        eprintln!("{file}: largest difference {worst:.3}, sum {sum:.0} (llama.cpp: {want_sum:.0})");
         // Ours rounds weights and activations to int8, the reference uses f16.
-        assert!(worst < 0.5 && (sum + 9626.4).abs() < 200.0);
+        assert!(worst < 0.5 && (sum - want_sum).abs() < 200.0);
     }
     // ANCHOR_END: vision_test
 }

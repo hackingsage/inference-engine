@@ -137,11 +137,21 @@ impl Seq {
     /// How many tokens to hand to a `Prefill` with room for `ctx` positions (0 = none). The prompt's last
     /// token always stays here: `forward_batch` turns it into the logits we sample from.
     fn offload(&self, ctx: usize) -> usize {
-        if !self.images.is_empty() {
-            return 0; // a `Prefill` gets token ids only
-        }
-        let n = (self.tokens.len() - 1).min(ctx).saturating_sub(self.computed);
+        self.offload_from(self.computed, ctx)
+    }
+
+    fn offload_from(&self, at: usize, ctx: usize) -> usize {
+        // A `Prefill` gets token ids only, so it stops where the next picture starts.
+        let text = self.tokens[at..].iter().take_while(|&&t| t & crate::vision::IMAGE_ID == 0).count();
+        let n = (self.tokens.len() - 1).min(ctx).min(at + text).saturating_sub(at);
         if n < MIN_PREFILL { 0 } else { n }
+    }
+
+    /// Where the CPU's share ends: after the next picture, if a `Prefill` can take over from there.
+    fn cpu_end(&self, ctx: usize) -> usize {
+        let picture = |i: usize| self.tokens[i] & crate::vision::IMAGE_ID != 0;
+        let mut ends = (self.computed + 1..self.tokens.len()).filter(|&i| picture(i - 1) && !picture(i));
+        ends.find(|&i| self.offload_from(i, ctx) > 0).unwrap_or(self.tokens.len())
     }
 
     /// A block that just became full gets a prefix hash, so later requests can share it.
@@ -263,7 +273,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
         let mut budget = cfg.max_batch_tokens;
         let mut plan = Vec::new();
         for i in order {
-            let k = (running[i].tokens.len() - running[i].computed).min(budget);
+            let k = (running[i].cpu_end(gpu_ctx) - running[i].computed).min(budget);
             if k == 0 {
                 break;
             }
@@ -319,6 +329,43 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::State;
     use std::sync::mpsc;
+
+    /// The GPU reads the text before and after a picture, never the picture itself.
+    #[test]
+    fn offload_stops_at_pictures() {
+        let picture = crate::vision::IMAGE_ID | 7;
+        let mut tokens = vec![1u32; 40];
+        tokens.extend([picture; 81]);
+        tokens.extend([2u32; 50]);
+        let params = GenParams { max_tokens: 1, temperature: 0.0, top_p: 1.0, seed: 1, json: false };
+        let mut s = Seq {
+            sampler: Sampler::new(&params),
+            events: mpsc::channel().0,
+            n_prompt: tokens.len(),
+            tokens,
+            images: Vec::new(),
+            computed: 0,
+            cached: 0,
+            blocks: Vec::new(),
+            hashes: Vec::new(),
+            max_total: 172,
+            utf8: Utf8Stream::default(),
+            generated: 0,
+            t_admit: Instant::now(),
+            t_first: None,
+        };
+        let mut at = |computed| {
+            s.computed = computed;
+            s.offload(4096)
+        };
+        // Before the picture, inside it, after it (the last token stays on the CPU), and at the end.
+        assert_eq!([at(0), at(40), at(100), at(121), at(170)], [40, 0, 0, 49, 0]);
+        // The CPU stops after the picture, so that the GPU gets the text behind it...
+        s.computed = 40;
+        assert_eq!((s.cpu_end(4096), s.cpu_end(0)), (121, 171)); // ...unless there is no GPU (room for 0)
+        s.tokens.truncate(121 + 20);
+        assert_eq!(s.cpu_end(4096), 141); // ...or too little text to be worth it
+    }
 
     /// A `Prefill` that works on the CPU, 48 tokens at a time, and breaks down after `left` calls:
     /// tests the scheduler's side of `--gpu 1` without a GPU.

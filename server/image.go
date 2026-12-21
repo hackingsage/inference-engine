@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	imageSide      = 512      // what SmolVLM's encoder expects
 	maxImagePixels = 40 << 20 // a small file can unpack to gigabytes: check the size before decoding
 	maxImages      = 4        // per request: each costs the engine about a second
 )
+
+var imageSide = 512 // pixels a side the vision model expects: 512 for SmolVLM, 384 for SmolVLM2 2.2B (-image-side)
 
 // ANCHOR: content_parts
 // UnmarshalJSON accepts OpenAI's two forms of `content`: a string, or a list of parts such as
