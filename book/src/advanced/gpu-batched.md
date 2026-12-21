@@ -498,12 +498,15 @@ And the GPU's side of it:
 {{#include ../../../engine/src/gpu/serve.rs:gpu_prefill}}
 ```
 
-Three details matter:
+Four details matter:
 
 - **The GPU has room for one sequence, the server has many.** `held` records which tokens the GPU's cache
   describes. If another user's turn came in between, or the start of the prompt was already cached on the
   CPU, the missing part is copied in first.
 - **The last prompt token stays on the CPU.** Its output is what we sample the first word from.
+- **Very short pieces stay on the CPU too.** While the GPU reads, the CPU waits, and so does everyone it was
+  writing for. `--gpu-min` sets the smallest number of waiting tokens worth a trip (default 32). For a single user
+  a lower number may answer short messages sooner; we haven't measured where the best value lies.
 - **The GPU can fail, the server shouldn't.** On an error, the scheduler drops the GPU and reads the rest of the
   prompt itself. A test breaks a stand-in GPU halfway through and checks the answers don't change.
 

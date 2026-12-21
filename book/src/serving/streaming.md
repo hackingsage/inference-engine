@@ -73,8 +73,9 @@ piece 2: "_end|>"
 > that without waiting for the whole answer?
 
 Hold back just enough. A stop string of length L can only be *partially* present in the last L − 1
-characters of what we've seen. So we send everything except the last L − 1 characters, and keep those
-until the next piece shows whether they're the start of a stop string:
+characters of what we've seen. The simple version always keeps the last L − 1 characters back, and that was our
+first one. But most text doesn't end in anything like `<|im`. So we look: does the end of the text match the
+*beginning* of a stop string? Only that part waits for the next piece, and everything else goes out at once:
 
 ```go
 {{#include ../../../server/template.go:stop_filter}}
@@ -83,10 +84,10 @@ until the next piece shows whether they're the start of a stop string:
 Two details:
 
 - **UTF-8 boundaries.** Cutting "the last L − 1 *bytes*" could split a multi-byte character (an emoji is
-  4 bytes). `utf8.RuneStart` moves the cut back to a character boundary, the same problem
-  `Utf8Stream` solved in the engine, one level up.
-- **The cost.** Users see text up to 9 bytes (the length of `<|im_end|>` minus one) later than it was
-  generated, roughly one token of delay. That's the price of never leaking a partial stop string.
+  4 bytes), so the first version had to move its cut back to a character boundary. Now the cut is always where a
+  stop string would begin, and that is a boundary already.
+- **The cost.** Ordinary text isn't delayed at all. A `<` waits for one more piece, in case it's the start of
+  `<|im_end|>`. That's the price of never leaking a partial stop string.
 
 The test `TestBlockingChatStopsAtStopString` feeds exactly the split above, and checks that
 `Hello` comes out and nothing after the stop string leaks.
@@ -148,7 +149,7 @@ code and more states to get wrong. For us, one wasted step per abandoned request
 1. `-N` turns off *curl's* output buffering. The server was already streaming; without `-N` curl
    collects the output before printing it.
 2. The filter finds each stop string's first index and takes the minimum, so the earliest match wins,
-   and the 5-byte hold-back of `"ENDING"` covers partial matches of both.
+   and the text held back is the longest tail that could begin either of them.
 3. Many proxies and load balancers close connections that are silent for 30-60 s. Comment lines are
    ignored by SSE clients but keep the connection alive.
 4. Graceful shutdown waits for in-flight handlers, so the 4 streams finish normally (up to the 30 s

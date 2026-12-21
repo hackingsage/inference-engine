@@ -124,12 +124,13 @@ Walk through what gets measured:
 > [!IMPORTANT]
 > **Pause and predict**
 >
-> The gateway's stop-string filter (from the streaming chapter) holds back up to 9 bytes so it never
-> sends half of `<|im_end|>`. What does that do to the TTFT that `loadgen` measures?
+> The first version of the gateway's stop-string filter (from the streaming chapter) always held back 9 bytes, so
+> it never sent half of `<|im_end|>`. What did that do to the TTFT that `loadgen` measures?
 
-It *adds* to it. The first content delta can't leave the gateway until the model has produced more
-than 9 bytes of text, which is usually two or three tokens. So the TTFT a client sees is "prefill +
-a couple of decode steps", not just prefill. It also means a delta can carry more than one token,
+It *added* to it. The first content delta couldn't leave the gateway until the model had produced more
+than 9 bytes of text, which is usually two or three tokens. So the TTFT a client saw was "prefill +
+a couple of decode steps", not just prefill. (The numbers in this chapter were measured with that version. Today's
+filter holds text back only if it could be the start of a stop string.) A delta can still carry more than one token,
 which is why the report calls them *tokens* but the code comments admit they are content deltas.
 Measurement tools see the system as a client does, quirks included. That's the point of them.
 
