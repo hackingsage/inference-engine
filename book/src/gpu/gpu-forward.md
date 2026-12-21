@@ -101,7 +101,8 @@ The activations are the CPU's `State`, field for field, as GPU buffers:
 ```
 
 Two of them are new: `pos` (one `u32`) and `rope_cs` (the cos and sin of this position's RoPE
-angles). We'll see why they're buffers and not push constants when we record. Then, per layer, the
+angles). The second `rope_cs` table and a few branches below are for
+[Gemma](../advanced/attention-scales.md#gemma-on-the-gpu), which came later; Llama ignores them. We'll see why they're buffers and not push constants when we record. Then, per layer, the
 norm weights (uploaded as f32), the seven matrices (through the same `upload` the mat-vec chapters
 built: repacked for Q8_0 and Q6_K, as is for Q4_K), and the KV cache:
 
@@ -246,7 +247,8 @@ A mat-vec step uploads its matrix and describes the dispatch:
 {{#include ../../../engine/src/gpu/forward.rs:matvec_step}}
 ```
 
-and a layer is fourteen steps, in exactly the order of the table at the top of this chapter:
+and a layer is fourteen steps, in exactly the order of the table at the top of this chapter (the `if let` parts
+add four more norms for Gemma):
 
 ```rust,ignore
 {{#include ../../../engine/src/gpu/forward.rs:record_layer}}
@@ -269,7 +271,7 @@ per step pointing at its buffers, and one command buffer with every dispatch and
 Because nothing in the command buffer depends on the token. The position isn't a push constant
 (push constants are *recorded* into the command buffer, frozen at record time); it's the content
 of the `pos` buffer, which the shaders read when they run. The token's embedding is the content of
-`x`, and the RoPE angles the content of `rope_cs`. The CPU writes those three buffers before each
+`x`, and the RoPE angles the content of `rope_cs`. The CPU writes those buffers before each
 submit, and the same commands compute a different token. The grid sizes are fixed too: attention
 is always one workgroup per head, and each workgroup loops as far as `pos` says. That's why the
 command buffer is begun *without* `ONE_TIME_SUBMIT`: it's submitted once per token, for the model's
@@ -296,7 +298,7 @@ Here's everything the CPU does per token:
 {{#include ../../../engine/src/gpu/forward.rs:forward}}
 ```
 
-Dequantize one embedding row, compute 32 (cos, sin) pairs, write three small buffers, submit, wait,
+Dequantize one embedding row, compute 32 (cos, sin) pairs, write a few small buffers, submit, wait,
 read the logits. The `submit` is the same one `Gpu::run_seq` uses (it was split out of it for this
 chapter), so the timestamps work as before: `Timing::gpu` is the GPU's own clock from the first
 command to the last.

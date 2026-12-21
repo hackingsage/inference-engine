@@ -177,6 +177,8 @@ work) check it:
 {{#include ../../../engine/src/gpu/shaders/rope_batch.comp:rope_batch}}
 ```
 
+(The `neox` half is for [Gemma](attention-scales.md#gemma-on-the-gpu). Llama takes the short branches at the end.)
+
 The CPU side is a loop over chunks: dequantize the chunk's embedding rows, write the position and
 count, the RoPE table for each token, and submit.
 
@@ -217,7 +219,8 @@ contiguous slice of the positions:
 ```
 
 The body is `attention.comp`'s online softmax with two changes: the loop runs over
-`[begin, end)` instead of `[0, n)`, and the result is written *unnormalised*, as the triple
+`[begin, end)` instead of `[0, n)` (`window` is for [Gemma](attention-scales.md#gemma-on-the-gpu); for Llama
+`first` is always 0), and the result is written *unnormalised*, as the triple
 (m, l, acc): the running max, the sum of `exp(score − m)`, and the weighted sum of V rows.
 
 > [!IMPORTANT]

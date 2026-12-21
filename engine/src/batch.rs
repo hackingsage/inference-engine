@@ -217,6 +217,7 @@ mod tests {
             "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             "granite-3.1-1b-a400m-instruct-Q4_K_M.gguf",
             "gemma-3-1b-it-Q4_K_M.gguf",
+            "gemma-3-4b-it-Q4_K_M.gguf",
             "minicpm3-4b-q4_k_m.gguf",
         ] {
             // How many tokens an expert gets depends on the whole batch, and the tile kernels (2 or more

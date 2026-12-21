@@ -19,7 +19,7 @@ mod shaders {
     // ANCHOR: shaders
     /// (output name, source file, preprocessor defines). One source can become several shaders:
     /// matmat.comp is compiled once per weight type, rope and attention once per KV-cache type.
-    pub const SHADERS: [(&str, &str, &[&str]); 20] = [
+    pub const SHADERS: [(&str, &str, &[&str]); 21] = [
         ("add", "add", &[]),
         ("matvec_q8_0", "matvec_q8_0", &[]),
         ("matvec_q4_k", "matvec_q4_k", &[]),
@@ -28,6 +28,7 @@ mod shaders {
         ("rope", "rope", &[]),
         ("attention", "attention", &[]),
         ("silu_mul", "silu_mul", &[]),
+        ("gelu_mul", "silu_mul", &["GELU"]),
         // "Making the GPU Win": batched prefill, split attention, f16 KV cache.
         ("rope_batch", "rope_batch", &[]),
         ("rope_batch_f16", "rope_batch", &["KV_F16"]),

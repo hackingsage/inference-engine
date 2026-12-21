@@ -33,6 +33,7 @@ pub const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm
 pub const ROPE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
 pub const ATTENTION_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv"));
 pub const SILU_MUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_mul.spv"));
+pub const GELU_MUL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gelu_mul.spv"));
 pub const ROPE_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_batch.spv"));
 pub const ROPE_BATCH_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope_batch_f16.spv"));
 pub const ATTENTION_SPLIT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention_split.spv"));

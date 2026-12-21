@@ -88,7 +88,7 @@ cargo build --release
 
 # 3. Run the stack (three terminals)
 ./target/release/engine serve --model ../models/smollm2-360m-instruct-q8_0.gguf      # terminal 1
-# Vulkan GPU? Build with `--features vulkan` and add `--gpu 1` to the line above (Llama-family models only)
+# Vulkan GPU? Build with `--features vulkan` and add `--gpu 1` to the line above (Llama-family models and Gemma 3)
 cd ../server; go run . -model smollm2-360m                                            # terminal 2
 cd ..; python -m agent "What is 17.5% of 2480?"                                       # terminal 3
 

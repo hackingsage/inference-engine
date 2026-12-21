@@ -69,15 +69,20 @@ mod tests {
     #[test]
     #[ignore]
     fn gpu_prefill_hands_over_to_the_cpu() {
-        let path = std::path::Path::new("../models/smollm2-360m-instruct-q8_0.gguf");
-        let gpu = match Gpu::new() {
-            Ok(g) if path.exists() => g,
-            _ => return eprintln!("skipping: needs a Vulkan device and {}", path.display()),
-        };
+        for file in ["smollm2-360m-instruct-q8_0.gguf", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf"] {
+            let path = std::path::Path::new("../models").join(file);
+            match Gpu::new() {
+                Ok(gpu) if path.exists() => hand_over(&gpu, &path),
+                _ => eprintln!("skipping: needs a Vulkan device and {}", path.display()),
+            }
+        }
+    }
+
+    fn hand_over(gpu: &Gpu, path: &std::path::Path) {
         let g = Gguf::open(path).unwrap();
         let model = Model::load(&g).unwrap();
         let tok = crate::tokenizer::Tokenizer::from_gguf(&g).unwrap();
-        let mut pre = GpuPrefill::new(&gpu, &model, 512).unwrap();
+        let mut pre = GpuPrefill::new(gpu, &model, 512).unwrap();
         let mut kv = PagedKv::new(128, model.cfg.n_layers, model.cfg.n_kv_heads * model.cfg.head_dim);
         let prompts = ["The capital of France is Paris. ", "One, two, three, four, five. "].map(|s| tok.encode(&s.repeat(30)));
         let blocks = prompts.each_ref().map(|p| [(); 2].map(|_| (0..p.len().div_ceil(BLOCK)).map(|_| kv.alloc().unwrap()).collect::<Vec<_>>()));
@@ -95,7 +100,7 @@ mod tests {
             assert!(n > 128, "needs more than one chunk");
             let gpu = model.forward_batch(&mut kv, &[Item { tokens: &p[n..], start: n, blocks: &b[0], logits: true, images: &[] }]);
             let cpu = model.forward_batch(&mut kv, &[Item { tokens: p, start: 0, blocks: &b[1], logits: true, images: &[] }]);
-            eprintln!("{n} tokens: max rel diff {:.2e}", rel_err(&gpu, &cpu));
+            eprintln!("{}: {n} tokens: max rel diff {:.2e}", path.display(), rel_err(&gpu, &cpu));
             assert!(rel_err(&gpu, &cpu) < 5e-2);
             assert_eq!(argmax(&gpu), argmax(&cpu));
         }

@@ -3,6 +3,8 @@
 // rope.comp for a batch of n tokens at positions p0..p0+n: RoPE on q (in place) and k, then K and V
 // into this layer's cache. One invocation per (token, pair). The CPU writes each token's (cos, sin)
 // table into `cs` before the submit. Decode runs it with n = 1, batched prefill with a whole chunk.
+// NeoX-style models (Gemma) pair dimension i with i + head_dim/2 instead of i + 1. Then one invocation
+// turns two pairs at once: dimensions (2s, 2s+1) with the same two in the head's second half.
 // With KV_F16 defined, the cache holds f16 pairs packed into one uint: half the bytes of f32.
 layout(local_size_x = 64) in;
 
@@ -21,10 +23,17 @@ layout(std430, set = 0, binding = 6) buffer VC { vec2 vc[]; };
 #define STORE(x) (x)
 #endif
 
-layout(push_constant) uniform Params { uint q_pairs; uint kv_pairs; uint head_pairs; } p;
+layout(push_constant) uniform Params { uint q_pairs; uint kv_pairs; uint head_pairs; uint neox; } p;
 
 vec2 rotate(vec2 ab, vec2 c) {
     return vec2(ab.x * c.x - ab.y * c.y, ab.x * c.y + ab.y * c.x);  // exactly model.rs's rope()
+}
+
+// NeoX: `a` holds two first halves, `b` their partners, c1 and c2 the angles of the two pairs.
+vec4 rotate2(vec2 a, vec2 b, vec2 c1, vec2 c2) {
+    vec2 co = vec2(c1.x, c2.x);
+    vec2 si = vec2(c1.y, c2.y);
+    return vec4(a * co - b * si, a * si + b * co);
 }
 
 void main() {
@@ -33,12 +42,32 @@ void main() {
     uint t = i / per;
     uint j = i % per;
     if (t >= n_tok) { return; }          // the grid is sized for a full chunk; this one may be shorter
-    if (j < p.q_pairs) {
-        q[t * p.q_pairs + j] = rotate(q[t * p.q_pairs + j], cs[t * p.head_pairs + j % p.head_pairs]);
+    uint c0 = t * p.head_pairs;
+    uint half_head = p.head_pairs / 2u;
+    if (p.neox != 0u) {
+        bool is_q = j < p.q_pairs;
+        uint i0 = is_q ? t * p.q_pairs + j : t * p.kv_pairs + j - p.q_pairs;
+        uint row = (p0 + t) * p.kv_pairs + j - p.q_pairs;  // only for k and v
+        if (!is_q) { vc[row] = STORE(v[i0]); }
+        uint s = j % p.head_pairs;                         // q's width is a multiple of a head's
+        if (s >= half_head) { return; }                    // done by its partner
+        vec2 c1 = cs[c0 + 2u * s];
+        vec2 c2 = cs[c0 + 2u * s + 1u];
+        if (is_q) {
+            vec4 r = rotate2(q[i0], q[i0 + half_head], c1, c2);
+            q[i0] = r.xy;
+            q[i0 + half_head] = r.zw;
+        } else {
+            vec4 r = rotate2(k[i0], k[i0 + half_head], c1, c2);
+            kc[row] = STORE(r.xy);
+            kc[row + half_head] = STORE(r.zw);
+        }
+    } else if (j < p.q_pairs) {
+        q[t * p.q_pairs + j] = rotate(q[t * p.q_pairs + j], cs[c0 + j % p.head_pairs]);
     } else {
         j -= p.q_pairs;
         uint row = (p0 + t) * p.kv_pairs;               // this token's row in the cache
-        kc[row + j] = STORE(rotate(k[t * p.kv_pairs + j], cs[t * p.head_pairs + j % p.head_pairs]));
+        kc[row + j] = STORE(rotate(k[t * p.kv_pairs + j], cs[c0 + j % p.head_pairs]));
         vc[row + j] = STORE(v[t * p.kv_pairs + j]);
     }
 }

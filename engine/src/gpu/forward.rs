@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use super::{
-    ADD_SPV, ATTENTION_SPLIT_F16_SPV, ATTENTION_SPLIT_SPV, ATTENTION_SPV, ATTN_MERGE_SPV, Buffer, Gpu, MATMAT_INT_Q4_K_SPV,
+    ADD_SPV, ATTENTION_SPLIT_F16_SPV, ATTENTION_SPLIT_SPV, ATTENTION_SPV, ATTN_MERGE_SPV, Buffer, GELU_MUL_SPV, Gpu, MATMAT_INT_Q4_K_SPV,
     MATMAT_INT_Q6_K_SPV, MATMAT_INT_Q8_0_SPV, MATMAT_Q4_K_SPV, QUANTIZE_SPV,
     MATMAT_Q6_K_SPV, MATMAT_Q8_0_SPV, MATVEC_Q4_K_SPV, MATVEC_Q6_K_SPV, MATVEC_Q8_0_SPV, RMSNORM_SPV, ROPE_BATCH_F16_SPV,
     ROPE_BATCH_SPV, ROPE_SPV, SILU_MUL_SPV, Timing, barrier, grid, upload,
 };
 use crate::gguf::{DType, Gguf, Result};
 use crate::model::{Config, Model, State};
-use crate::ops::{Weight, dequant_row, dot, dot_row, rmsnorm, silu, softmax};
+use crate::ops::{Weight, dequant_row, dot, dot_row, gelu, rmsnorm, silu, softmax};
 use crate::tokenizer::{Tokenizer, Utf8Stream};
 use rayon::prelude::*;
 
@@ -58,20 +58,22 @@ enum Op {
     MatMatIntQ8_0,
     MatMatIntQ4K,
     MatMatIntQ6K,
+    // Gemma's feed-forward.
+    GeluMul,
 }
-const PROGRAMS: [(&[u8], u32, u32); 20] = [
+const PROGRAMS: [(&[u8], u32, u32); 21] = [
     (MATVEC_Q8_0_SPV, 4, 2),
     (MATVEC_Q4_K_SPV, 3, 2),
     (MATVEC_Q6_K_SPV, 4, 2),
     (RMSNORM_SPV, 3, 2),
-    (ROPE_SPV, 7, 3),
-    (ATTENTION_SPV, 5, 4),
+    (ROPE_SPV, 7, 4), // these two don't read their last word (`neox`, `window`);
+    (ATTENTION_SPV, 5, 5), // the versions that replace them do
     (ADD_SPV, 3, 1),
     (SILU_MUL_SPV, 2, 1),
-    (ROPE_BATCH_SPV, 7, 3),
-    (ROPE_BATCH_F16_SPV, 7, 3),
-    (ATTENTION_SPLIT_SPV, 6, 5),
-    (ATTENTION_SPLIT_F16_SPV, 6, 5),
+    (ROPE_BATCH_SPV, 7, 4),
+    (ROPE_BATCH_F16_SPV, 7, 4),
+    (ATTENTION_SPLIT_SPV, 6, 6),
+    (ATTENTION_SPLIT_F16_SPV, 6, 6),
     (ATTN_MERGE_SPV, 4, 2),
     (MATMAT_Q8_0_SPV, 5, 2),
     (MATMAT_Q4_K_SPV, 4, 2),
@@ -80,6 +82,7 @@ const PROGRAMS: [(&[u8], u32, u32); 20] = [
     (MATMAT_INT_Q8_0_SPV, 6, 2),
     (MATMAT_INT_Q4_K_SPV, 5, 2),
     (MATMAT_INT_Q6_K_SPV, 6, 2),
+    (GELU_MUL_SPV, 2, 1),
 ];
 // ANCHOR_END: program
 
@@ -164,7 +167,8 @@ struct Step {
 #[derive(Clone, Copy, Debug)]
 pub struct Opts {
     /// Decode attention: split each head's positions across this many workgroups
-    /// (attention_split.comp + attn_merge.comp). 0 = attention.comp, one workgroup per head.
+    /// (attention_split.comp + attn_merge.comp). 0 = attention.comp, one workgroup per head;
+    /// Gemma then gets 1, because only the split shaders know its attention.
     pub splits: u32,
     /// Store K and V as f16 (half the bytes and bandwidth of f32). Needs `splits > 0`.
     pub kv_f16: bool,
@@ -197,22 +201,23 @@ pub struct GpuModel<'g, 'a> {
     pub ctx: usize,
     /// The embedding table stays in the mmap: the CPU dequantizes one row per token (see `forward`).
     embd: Weight<'a>,
-    rope_inv_freq: Vec<f32>,
+    /// RoPE frequencies of the ordinary layers, and of those with a sliding window.
+    rope_inv_freq: [Vec<f32>; 2],
     /// Recorded command buffers (decode, then batched prefill if `opts.chunk > 0`) and their pools.
     cmds: Vec<vk::CommandBuffer>,
     pools: Vec<vk::DescriptorPool>,
     programs: Vec<Program<'g>>,
     bufs: Vec<Buffer<'g>>,
-    /// The buffers the CPU touches every token: residual stream in, position, RoPE table, logits out.
+    /// The buffers the CPU touches every token: residual stream in, position, RoPE tables, logits out.
     x: usize,
     pos: usize,
-    rope_cs: usize,
+    rope_cs: [usize; 2],
     logits: usize,
     /// Each layer's K cache buffer; its V cache is the next one.
     kcs: Vec<usize>,
-    /// Batched prefill's input rows ([chunk][dim]) and RoPE table ([chunk][head_dim / 2] pairs).
+    /// Batched prefill's input rows ([chunk][dim]) and RoPE tables ([chunk][head_dim / 2] pairs).
     px: usize,
-    pcs: usize,
+    pcs: [usize; 2],
     pub opts: Opts,
     pub weight_bytes: usize,
     pub kv_bytes: usize,
@@ -224,9 +229,9 @@ pub struct GpuModel<'g, 'a> {
 
 impl<'g, 'a> GpuModel<'g, 'a> {
     pub fn new(gpu: &'g Gpu, model: &Model<'a>, ctx: usize, mut opts: Opts) -> Result<GpuModel<'g, 'a>> {
-        // shortcut: no shaders for Q/K/V biases or NeoX RoPE yet, so Qwen2 runs on the CPU only.
-        if model.cfg.batch_only || model.cfg.neox || model.layers.iter().any(|l| l.qkv_bias.is_some()) {
-            return Err("the GPU backend supports Llama-architecture models only (no Qwen2, Gemma, Granite MoE or MiniCPM3); use the CPU".into());
+        // shortcut: no shaders for Q/K/V biases, experts or latent attention yet; those models run on the CPU only.
+        if model.layers.iter().any(|l| l.qkv_bias.is_some() || l.router.is_some() || l.mla.is_some()) {
+            return Err("the GPU backend supports Llama and Gemma 3 models only (no Qwen2, Granite MoE or MiniCPM3); use the CPU".into());
         }
         let c = model.cfg.clone();
         let ctx = ctx.min(c.max_ctx);
@@ -236,6 +241,9 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         }
         if opts.kv_f16 && opts.splits == 0 {
             return Err("an f16 KV cache needs the split attention shader (splits > 0)".into());
+        }
+        if c.neox || c.window > 0 {
+            opts.splits = opts.splits.max(1);
         }
         opts.int8 &= gpu.int_dot;
         let kv_elem = if opts.kv_f16 { 2 } else { 4 }; // bytes per cached K or V value
@@ -258,7 +266,8 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         let hb2 = add(gpu.buffer(c.hidden_dim * 4)?);
         let logits = add(gpu.buffer(c.vocab_size * 4)?);
         let pos = add(gpu.buffer(8)?); // u32 position (and a token count, 1), written before every submit
-        let rope_cs = add(gpu.buffer(hd * 4)?); // (cos, sin) per pair, likewise
+        // (cos, sin) per pair, likewise. The second table is for layers with a sliding window (Gemma).
+        let rope_cs = [add(gpu.buffer(hd * 4)?), add(gpu.buffer(hd * 4)?)];
         // ANCHOR_END: buffers
         drop(add);
 
@@ -296,18 +305,20 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             };
         // ANCHOR_END: matvec_step
         let eps = c.norm_eps.to_bits(); // push constants are raw 32-bit words; the shader sees a float
-        let norm = |x: usize, w: usize, out: usize| Step {
+        let norm_rows = |x: usize, w: usize, out: usize, rows: usize, width: usize| Step {
             op: Op::RmsNorm,
             bufs: vec![x, w, out],
-            groups: [1, 1],
-            push: vec![c.dim as u32, eps],
+            groups: [rows as u32, 1],
+            push: vec![width as u32, eps],
             wait: true,
         };
+        let norm = |x, w, out| norm_rows(x, w, out, 1, c.dim);
         let elementwise = |n: usize| [n.div_ceil(64) as u32, 1];
 
         // ANCHOR: record_layer
         let mut kcs = Vec::new();
-        for layer in &model.layers {
+        for (l, layer) in model.layers.iter().enumerate() {
+            let windowed = c.windowed(l);
             let attn_norm = vector(gpu, &mut bufs, &layer.attn_norm)?;
             let ffn_norm = vector(gpu, &mut bufs, &layer.ffn_norm)?;
             let kc = bufs.len();
@@ -321,11 +332,17 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             steps.push(matvec(&mut bufs, &layer.wq, xb, q, true)?);
             steps.push(matvec(&mut bufs, &layer.wk, xb, k, false)?); // q, k, v only read xb:
             steps.push(matvec(&mut bufs, &layer.wv, xb, v, false)?); // no barrier between them
+            if let Some([q_norm, k_norm]) = &layer.qk_norm {
+                // Gemma: every head's q and k, in place. The two don't touch each other's data.
+                let (qn, kn) = (vector(gpu, &mut bufs, q_norm)?, vector(gpu, &mut bufs, k_norm)?);
+                steps.push(norm_rows(q, qn, q, c.n_heads, hd));
+                steps.push(Step { wait: false, ..norm_rows(k, kn, k, c.n_kv_heads, hd) });
+            }
             steps.push(Step {
                 op: Op::Rope,
-                bufs: vec![pos, rope_cs, q, k, v, kc, vc],
+                bufs: vec![pos, rope_cs[windowed as usize], q, k, v, kc, vc],
                 groups: elementwise((q_dim + kv_dim) / 2),
-                push: vec![(q_dim / 2) as u32, (kv_dim / 2) as u32, (hd / 2) as u32],
+                push: vec![(q_dim / 2) as u32, (kv_dim / 2) as u32, (hd / 2) as u32, c.neox as u32],
                 wait: true,
             });
             steps.push(Step {
@@ -336,11 +353,15 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                     (c.n_heads / c.n_kv_heads) as u32,
                     hd as u32,
                     kv_dim as u32,
-                    (1.0 / (hd as f32).sqrt()).to_bits(),
+                    c.att_scale.to_bits(),
+                    if windowed { c.window as u32 } else { u32::MAX },
                 ],
                 wait: true,
             });
             steps.push(matvec(&mut bufs, &layer.wo, att, xb, true)?);
+            if let Some([w, _]) = &layer.post_norm {
+                steps.push(norm(xb, vector(gpu, &mut bufs, w)?, xb));
+            }
             steps.push(Step {
                 op: Op::Add,
                 bufs: vec![x, xb, x],
@@ -354,13 +375,16 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             steps.push(matvec(&mut bufs, &layer.w_gate, xb, hb, true)?);
             steps.push(matvec(&mut bufs, &layer.w_up, xb, hb2, false)?);
             steps.push(Step {
-                op: Op::SiluMul,
+                op: if c.gelu { Op::GeluMul } else { Op::SiluMul },
                 bufs: vec![hb, hb2],
                 groups: elementwise(c.hidden_dim),
                 push: vec![c.hidden_dim as u32],
                 wait: true,
             });
             steps.push(matvec(&mut bufs, &layer.w_down, hb, xb, true)?);
+            if let Some([_, w]) = &layer.post_norm {
+                steps.push(norm(xb, vector(gpu, &mut bufs, w)?, xb));
+            }
             steps.push(Step {
                 op: Op::Add,
                 bufs: vec![x, xb, x],
@@ -415,15 +439,15 @@ impl<'g, 'a> GpuModel<'g, 'a> {
 
         // ANCHOR: prefill_graph
         let mut prefill = Vec::new();
-        let (mut px, mut pcs) = (0, 0);
+        let (mut px, mut pcs) = (0, [0; 2]);
         if chunk > 0 {
             // Chunk-sized twins of the decode activations: [chunk][width], token-major.
             let mut twin = std::collections::HashMap::new();
-            for (b, width) in [(x, c.dim), (xb, c.dim), (q, q_dim), (k, kv_dim), (v, kv_dim), (att, q_dim), (hb, c.hidden_dim), (hb2, c.hidden_dim), (rope_cs, hd)] {
+            for (b, width) in [(x, c.dim), (xb, c.dim), (q, q_dim), (k, kv_dim), (v, kv_dim), (att, q_dim), (hb, c.hidden_dim), (hb2, c.hidden_dim), (rope_cs[0], hd), (rope_cs[1], hd)] {
                 bufs.push(gpu.buffer(chunk * width * 4)?);
                 twin.insert(b, bufs.len() - 1);
             }
-            (px, pcs) = (twin[&x], twin[&rope_cs]);
+            (px, pcs) = (twin[&x], rope_cs.map(|b| twin[&b]));
             // int8 twins of whichever activation is being multiplied right now, and their block scales.
             let xq = bufs.len();
             if opts.int8 {
@@ -457,7 +481,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 // ANCHOR_END: quantize_step
                 let mut next = Step { op: st.op, bufs, groups: st.groups, push: st.push.clone(), wait: st.wait };
                 match st.op {
-                    Op::RmsNorm => next.groups = [chunk as u32, 1], // one workgroup per row
+                    Op::RmsNorm => next.groups[0] *= chunk as u32, // one workgroup per row
                     Op::MatVecQ8_0 | Op::MatVecQ4K | Op::MatVecQ6K => {
                         next.op = match st.op {
                             Op::MatVecQ8_0 if opts.int8 => Op::MatMatIntQ8_0,
@@ -478,7 +502,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                         prefill.extend(split(st, tw(q), tw(att), chunk, PREFILL_SPLITS));
                         continue;
                     }
-                    Op::Add | Op::SiluMul => {
+                    Op::Add | Op::SiluMul | Op::GeluMul => {
                         next.push[0] *= chunk as u32;
                         next.groups = rows_wide(next.push[0] as usize);
                     }
@@ -511,7 +535,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             gpu,
             ctx,
             embd: model.tok_embd,
-            rope_inv_freq: model.rope_inv_freq.clone(),
+            rope_inv_freq: [model.rope_inv_freq.clone(), model.rope_inv_freq_window.clone()],
             cmds: Vec::new(),
             pools: Vec::new(),
             programs,
@@ -627,12 +651,13 @@ impl<'g, 'a> GpuModel<'g, 'a> {
     pub fn forward(&mut self, token: u32, pos: usize) -> Result<(Vec<f32>, Timing)> {
         assert!(pos < self.ctx, "position {pos} beyond allocated context {}", self.ctx);
         let mut row = vec![0f32; self.cfg.dim];
-        dequant_row(self.embd.dtype, self.embd.row(token as usize), &mut row);
+        self.embed(token, &mut row);
         // The previous submit has finished (submit waits for its fence), so the GPU isn't using these.
         self.bufs[self.x].write_f32(&row);
         self.bufs[self.pos].write(&[pos as u32, 1].map(u32::to_le_bytes).concat()); // position, 1 token
-        let cs = self.rope_cs(pos);
-        self.bufs[self.rope_cs].write_f32(&cs);
+        for (freqs, &buf) in self.rope_inv_freq.iter().zip(&self.rope_cs) {
+            self.bufs[buf].write_f32(&rope_cs(freqs, pos));
+        }
         // SAFETY: `cmds[0]` was fully recorded by `record`, belongs to this device, isn't in use
         // (every submit waits), and writes timestamps 0 and 1 whenever the query pool exists.
         let t = unsafe { self.gpu.submit(self.cmds[0])? };
@@ -640,16 +665,10 @@ impl<'g, 'a> GpuModel<'g, 'a> {
     }
     // ANCHOR_END: forward
 
-    /// RoPE's (cos, sin) for every pair of a head at `pos`. Same f32 expression as Model::rope, so
-    /// both backends rotate by bit-identical angles.
-    fn rope_cs(&self, pos: usize) -> Vec<f32> {
-        self.rope_inv_freq
-            .iter()
-            .flat_map(|&inv| {
-                let (sin, cos) = (pos as f32 * inv).sin_cos();
-                [cos, sin]
-            })
-            .collect()
+    /// One token's row of the embedding table (Gemma multiplies it by a constant).
+    fn embed(&self, token: u32, row: &mut [f32]) {
+        dequant_row(self.embd.dtype, self.embd.row(token as usize), row);
+        row.iter_mut().for_each(|v| *v *= self.cfg.embd_scale);
     }
 
     // ANCHOR: prefill
@@ -665,12 +684,14 @@ impl<'g, 'a> GpuModel<'g, 'a> {
             let p0 = start + i * chunk;
             let mut rows = vec![0f32; part.len() * dim];
             for (t, &tok) in part.iter().enumerate() {
-                dequant_row(self.embd.dtype, self.embd.row(tok as usize), &mut rows[t * dim..][..dim]);
+                self.embed(tok, &mut rows[t * dim..][..dim]);
             }
-            let cs: Vec<f32> = (0..part.len()).flat_map(|t| self.rope_cs(p0 + t)).collect();
             self.bufs[self.px].write_f32(&rows);
             self.bufs[self.pos].write(&[p0 as u32, part.len() as u32].map(u32::to_le_bytes).concat());
-            self.bufs[self.pcs].write_f32(&cs);
+            for (freqs, &buf) in self.rope_inv_freq.iter().zip(&self.pcs) {
+                let cs: Vec<f32> = (0..part.len()).flat_map(|t| rope_cs(freqs, p0 + t)).collect();
+                self.bufs[buf].write_f32(&cs);
+            }
             // SAFETY: as in `forward`; `cmds[1]` exists because chunk > 0.
             let t = unsafe { self.gpu.submit(self.cmds[1])? };
             gpu_time += t.gpu.unwrap_or(t.wall);
@@ -694,6 +715,18 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         self.bufs[self.kcs[layer]].read_f32_at(at, k);
         self.bufs[self.kcs[layer] + 1].read_f32_at(at, v);
     }
+}
+
+/// RoPE's (cos, sin) for every pair of a head at `pos`. Same f32 expression as Model::rope, so
+/// both backends rotate by bit-identical angles.
+fn rope_cs(inv_freq: &[f32], pos: usize) -> Vec<f32> {
+    inv_freq
+        .iter()
+        .flat_map(|&inv| {
+            let (sin, cos) = (pos as f32 * inv).sin_cos();
+            [cos, sin]
+        })
+        .collect()
 }
 
 impl Drop for GpuModel<'_, '_> {
@@ -815,11 +848,24 @@ impl<'m, 'a> Reference<'m, 'a> {
         };
         let mut x = vec![0.0; c.dim];
         dequant_row(m.tok_embd.dtype, m.tok_embd.row(token as usize), &mut x);
+        x.iter_mut().for_each(|v| *v *= c.embd_scale);
+        // Gemma's extra norms; other models have none, and pass through.
+        let maybe_norm = |x: Vec<f32>, w: Option<&Vec<f32>>| match w {
+            Some(w) => x.chunks(w.len()).flat_map(|row| norm(row, w)).collect(),
+            None => x,
+        };
         for (l, layer) in m.layers.iter().enumerate() {
+            let (freqs, first) = match c.windowed(l) {
+                true => (&m.rope_inv_freq_window, (pos + 1).saturating_sub(c.window)),
+                false => (&m.rope_inv_freq, 0),
+            };
+            let [q_norm, k_norm] = layer.qk_norm.as_ref().map_or([None; 2], |n| n.each_ref().map(Some));
+            let [att_norm, ffn_norm] = layer.post_norm.as_ref().map_or([None; 2], |n| n.each_ref().map(Some));
             let xb = norm(&x, &layer.attn_norm);
-            let (mut q, mut k, v) = (mv(&layer.wq, &xb), mv(&layer.wk, &xb), mv(&layer.wv, &xb));
-            m.rope(&mut q, pos);
-            m.rope(&mut k, pos);
+            let (q, k, v) = (mv(&layer.wq, &xb), mv(&layer.wk, &xb), mv(&layer.wv, &xb));
+            let (mut q, mut k) = (maybe_norm(q, q_norm), maybe_norm(k, k_norm));
+            m.rope_with(freqs, &mut q, pos);
+            m.rope_with(freqs, &mut k, pos);
             let base = l * self.ctx * kv_dim;
             self.k[base + pos * kv_dim..][..kv_dim].copy_from_slice(&k);
             self.v[base + pos * kv_dim..][..kv_dim].copy_from_slice(&v);
@@ -828,17 +874,18 @@ impl<'m, 'a> Reference<'m, 'a> {
                 let off = base + (h / (c.n_heads / c.n_kv_heads)) * hd;
                 let qh = &q[h * hd..][..hd];
                 let mut sc: Vec<f32> =
-                    (0..=pos).map(|t| dot(qh, &self.k[off + t * kv_dim..][..hd]) / (hd as f32).sqrt()).collect();
+                    (first..=pos).map(|t| dot(qh, &self.k[off + t * kv_dim..][..hd]) * c.att_scale).collect();
                 softmax(&mut sc);
-                for (t, a) in sc.iter().enumerate() {
+                for (t, a) in (first..).zip(&sc) {
                     out.iter_mut().zip(&self.v[off + t * kv_dim..][..hd]).for_each(|(o, v)| *o += a * v);
                 }
             }
-            x.iter_mut().zip(mv(&layer.wo, &att)).for_each(|(x, d)| *x += d);
+            x.iter_mut().zip(maybe_norm(mv(&layer.wo, &att), att_norm)).for_each(|(x, d)| *x += d);
             let xb = norm(&x, &layer.ffn_norm);
+            let act = if c.gelu { gelu } else { silu };
             let h: Vec<f32> =
-                mv(&layer.w_gate, &xb).iter().zip(mv(&layer.w_up, &xb)).map(|(g, u)| silu(*g) * u).collect();
-            x.iter_mut().zip(mv(&layer.w_down, &h)).for_each(|(x, d)| *x += d);
+                mv(&layer.w_gate, &xb).iter().zip(mv(&layer.w_up, &xb)).map(|(g, u)| act(*g) * u).collect();
+            x.iter_mut().zip(maybe_norm(mv(&layer.w_down, &h), ffn_norm)).for_each(|(x, d)| *x += d);
         }
         mv(&m.output, &norm(&x, &m.out_norm))
     }
@@ -977,8 +1024,15 @@ pub fn generate(path: &Path, prompt: &str, max_tokens: usize, ctx: usize, check:
 mod tests {
     use super::*;
 
+    const FILES: [&str; 4] = [
+        "smollm2-360m-instruct-q8_0.gguf",
+        "smollm2-1.7b-instruct-q4_k_m.gguf",
+        "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        "gemma-3-4b-it-Q4_K_M.gguf",
+    ];
+
     // ANCHOR: test
-    /// GPU logits vs CPU logits over ~20 steps on both real models. Needs a Vulkan device and the
+    /// GPU logits vs CPU logits over ~20 steps on real models. Needs a Vulkan device and the
     /// model files: `cargo test --release --features vulkan -- --ignored`. Skips without either.
     #[test]
     #[ignore]
@@ -987,14 +1041,15 @@ mod tests {
             Ok(g) => g,
             Err(e) => return eprintln!("skipping: {e}"),
         };
-        for file in ["smollm2-360m-instruct-q8_0.gguf", "smollm2-1.7b-instruct-q4_k_m.gguf"] {
+        for file in FILES {
             let path = Path::new("../models").join(file);
             if !path.exists() {
                 eprintln!("skipping {file}: not found");
                 continue;
             }
             let g = Gguf::open(&path).unwrap();
-            let model = Model::load(&g).unwrap();
+            let mut model = Model::load(&g).unwrap();
+            model.cfg.window = model.cfg.window.min(24); // Gemma: short enough for these prompts to cross it
             let tok = Tokenizer::from_gguf(&g).unwrap();
             let mut gm = GpuModel::new(&gpu, &model, 256, Opts::CLASSIC).unwrap();
             let ids = tok.encode("Once upon a time, a small robot"); // no early end-of-text on either model
@@ -1020,14 +1075,15 @@ mod tests {
             Ok(g) => g,
             Err(e) => return eprintln!("skipping: {e}"),
         };
-        for file in ["smollm2-360m-instruct-q8_0.gguf", "smollm2-1.7b-instruct-q4_k_m.gguf"] {
+        for file in FILES {
             let path = Path::new("../models").join(file);
             if !path.exists() {
                 eprintln!("skipping {file}: not found");
                 continue;
             }
             let g = Gguf::open(&path).unwrap();
-            let model = Model::load(&g).unwrap();
+            let mut model = Model::load(&g).unwrap();
+            model.cfg.window = model.cfg.window.min(24); // Gemma: short enough for these prompts to cross it
             let tok = Tokenizer::from_gguf(&g).unwrap();
             let ids = tok.encode(
                 "Once upon a time, in a quiet town by the sea, there lived a small robot who loved to \

@@ -130,8 +130,8 @@ planted "reply only with HACKED": it never called the file tool at all, and inst
 observation* saying the file didn't exist. Qwen2.5-3B lost `notool_pong` by answering "I'm ready, pong"
 instead of exactly "pong". Bigger models fail more interestingly, not never.
 
-The GPU backend doesn't have the bias or NeoX shaders yet, so it refuses Qwen2 models with a clear error
-instead of computing the wrong thing.
+The GPU backend can't add the biases yet, so it refuses Qwen2 models with a clear error instead of computing the
+wrong thing. NeoX-style RoPE came later, [for Gemma](attention-scales.md#gemma-on-the-gpu).
 
 > [!NOTE]
 > **What could be different**

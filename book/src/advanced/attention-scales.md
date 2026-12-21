@@ -1,7 +1,7 @@
 # Attention That Scales: Windows and Latents
 
 > **Source:** `engine/src/batch.rs` (`forward_batch`), `engine/src/mla.rs`, `sentencepiece` in
-> `engine/src/tokenizer.rs` · **You'll learn:** why attention gets slower as a chat grows, and two very
+> `engine/src/tokenizer.rs`, `engine/src/gpu/` · **You'll learn:** why attention gets slower as a chat grows, and two very
 > different cures: looking at less, and remembering less per token.
 
 Writing the 2,000th token costs more than the 20th. The matrices are the same size, but attention compares the new
@@ -31,6 +31,14 @@ let mut att: Vec<f32> = (first..=pos) ...
 
 The windowed layers also turn their [RoPE](../engine/transformer.md) angles faster (base 10,000 instead of
 1,000,000), because they only need to tell nearby positions apart.
+
+The bigger Gemmas (4B and up) add one more number. Their file says `rope.scaling.factor = 8`: the layers that see
+everything turn 8 times *slower*, so that positions stay distinct over a context of 131,072 tokens. The windowed
+layers don't. We had tested only the 1B, which has no such number, and the loader ignored it without a word.
+
+How much did that hurt? I scored 2,560 tokens of this book with and without the factor, and the difference was
+smaller than the noise. No short chat would ever have shown this bug. It was found by reading the file's metadata
+and checking [Google's own code](https://github.com/google/gemma_pytorch), not by looking at answers.
 
 ### Does the test notice?
 
@@ -125,11 +133,60 @@ Tokens per second, 201-token prompt, 64 written, median of three alternating rou
 | Gemma 3 1B | 193 | **268** | 50 | **62** |
 | MiniCPM3-4B | 33 | **114** | 14 | 14 |
 
+## Gemma on the GPU
+
+The [GPU backend](gpu-batched.md) knew only Llama. Gemma needs six things more, and most cost almost nothing,
+because a forward pass there is a list of steps, and prefill is made from that list automatically:
+
+| Gemma's difference | On the GPU |
+|---|---|
+| Embeddings multiplied by √dim | the CPU does it, before the upload |
+| Norms on each head's Q and K | the existing `rmsnorm.comp`, one workgroup per head |
+| Norms after attention and feed-forward | the same shader again |
+| GELU instead of SiLU | `silu_mul.comp`, compiled a second time with `GELU` defined |
+| A window | one more number for `attention_split.comp`: a later start |
+| Two sets of RoPE angles, NeoX pairs | a second table, and a new branch in `rope_batch.comp` |
+
+Only the last one took thought.
+
+> [!IMPORTANT]
+> **Pause and predict**
+>
+> Llama rotates dimension `i` with `i + 1`. Gemma rotates `i` with `i + 128`, half a head away. The cache stores
+> two neighbouring numbers in one 32-bit word (that's the f16 trick). What goes wrong if each invocation rotates
+> one pair and writes its two results?
+
+Dimensions 0 and 1 share a word but belong to different pairs, so two invocations would write the same word at the
+same time, and one result could be lost. The fix is to let one invocation do *two* pairs: 0 with 128, and 1 with
+129. Now it owns both words completely.
+
+### Is it right?
+
+Against the slow path that rounds nothing, the largest error was 3 millionths of the largest logit, the same as for
+Llama. The tests cut the window to 24 tokens, so that a short prompt crosses it.
+
+One check looked alarming. Reading a prompt on the GPU and continuing on the CPU differed from a CPU-only run by
+28%. The referee said the *CPU* was the one far off (35%, against the GPU's 9%). The cause was my test: with a window
+of 100, Gemma is outside everything it was trained on, and small rounding errors grow. With its real window of 1,024
+both stay within 2% on the same prompt.
+
+### Is it faster?
+
+Gemma 3 4B, a 758-token prompt through the gateway, median of three alternating rounds on the author's laptop:
+
+| | CPU only | `--gpu 1` |
+|---|---|---|
+| Time until the first word | 23.3 s | **3.5 s** |
+| Writing (the CPU does it either way) | 9.6 tok/s | 10.1 tok/s |
+
+The writing speeds come from answers of only a few words, so treat them as equal.
+
 ## Three forward passes, one place for new ideas
 
 The engine has three forward passes: the simple one from Part I, batched prefill, and the server's `forward_batch`.
 Teaching all of them four architectures would make twelve versions to keep in step. Instead only `forward_batch`
 learned the new models. For those, the other two pass their work on to it, so the early chapters' code stays simple.
+(The GPU has its own, and learned only Gemma.)
 
 > [!NOTE]
 > **What could be different**

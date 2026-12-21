@@ -271,13 +271,17 @@ impl<'a> Model<'a> {
             Some(name) => vector(g, name, rot / 2)?,
             None => vec![1.0; rot / 2],
         };
-        let freqs = |theta: f32| -> Vec<f32> {
-            (0..rot / 2).map(|i| theta.powf(-((2 * i) as f32) / rot as f32) / factors[i]).collect()
+        let freqs = |theta: f32, slower: f32| -> Vec<f32> {
+            (0..rot / 2).map(|i| theta.powf(-((2 * i) as f32) / rot as f32) / (factors[i] * slower)).collect()
         };
+        // "Linear" scaling turns every angle this many times slower, to fit a longer context. Gemma 3 (4B
+        // and up) does it on the layers that see everything, not on the windowed ones.
+        let linear = g.get(&format!("{arch}.rope.scaling.type")).and_then(Value::as_str) == Some("linear");
+        let slower = if linear { f("rope.scaling.factor", 1.0) } else { 1.0 };
         Ok(Model {
             out_norm: vector(g, "output_norm.weight", dim)?,
-            rope_inv_freq: freqs(cfg.rope_theta),
-            rope_inv_freq_window: freqs(f("rope.freq_base_swa", if arch == "gemma3" { 10000.0 } else { cfg.rope_theta })),
+            rope_inv_freq: freqs(cfg.rope_theta, slower),
+            rope_inv_freq_window: freqs(f("rope.freq_base_swa", if arch == "gemma3" { 10000.0 } else { cfg.rope_theta }), 1.0),
             cfg,
             tok_embd,
             layers,
@@ -631,5 +635,17 @@ mod tests {
         let d2 = slow.iter().zip(&resumed).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         assert!(d2 < 1e-2, "resumed max |logit diff| = {d2}");
         eprintln!("prefill vs token-by-token: max |logit diff| = {max_diff:.2e}, resumed = {d2:.2e}");
+    }
+
+    /// Gemma 3 4B turns its full layers' angles 8 times slower, and only those.
+    #[test]
+    fn gemma_4b_scales_only_its_full_layers() {
+        let path = std::path::Path::new("../models/gemma-3-4b-it-Q4_K_M.gguf");
+        if !path.exists() {
+            return eprintln!("skipping: {} not found", path.display());
+        }
+        let g = Gguf::open(path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert_eq!((m.rope_inv_freq[0], m.rope_inv_freq_window[0]), (1.0 / 8.0, 1.0));
     }
 }

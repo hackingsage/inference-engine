@@ -4,7 +4,8 @@
 // takes a contiguous slice of the positions and writes its partial online-softmax state
 // (max m, sum l, unnormalised acc). attn_merge.comp combines the S partials afterwards.
 // The grid is (S * n_heads, n_tokens): decode uses n_tokens = 1, batched prefill the whole chunk,
-// and token t attends over positions 0..p0+t (the causal mask is that loop bound).
+// and token t attends over positions 0..p0+t (the causal mask is that loop bound), or only over the
+// last `window` of them (sliding-window attention is just a later start).
 
 // ANCHOR: split_decl
 layout(local_size_x = 64) in;
@@ -24,7 +25,8 @@ layout(std430, set = 0, binding = 4) buffer ML { vec2 ml[]; };               // 
 layout(std430, set = 0, binding = 5) buffer ACC { float pacc[]; };           // [n][n_heads][S][head_dim]
 
 // kv_mul = query heads per KV head (GQA). head_dim: a multiple of 64, at most 256. S = splits.
-layout(push_constant) uniform Params { uint kv_mul; uint head_dim; uint kv_dim; float scale; uint S; } p;
+// window: how many positions back a token sees (0xffffffff = all of them).
+layout(push_constant) uniform Params { uint kv_mul; uint head_dim; uint kv_dim; float scale; uint window; uint S; } p;
 
 shared float qh[256];
 shared float s[64];
@@ -40,9 +42,10 @@ void main() {
     if (t >= n_tok) { return; }                  // whole workgroup: barrier() below stays safe
 
     uint n = p0 + t + 1u;                        // positions this token sees, itself included
-    uint len = (n + p.S - 1u) / p.S;             // this split's share...
-    uint begin = min(n, split * len);
-    uint end = min(n, begin + len);              // ...may be empty when n < S
+    uint first = n - min(n, p.window);           // the oldest of them
+    uint len = (n - first + p.S - 1u) / p.S;     // this split's share...
+    uint begin = min(n, first + split * len);
+    uint end = min(n, begin + len);              // ...may be empty when there are fewer than S
     uint kv_off = (h / p.kv_mul) * p.head_dim / 2u;   // in pairs
     uint hp = p.head_dim / 2u;
     uint row_pairs = p.kv_dim / 2u;
