@@ -7,7 +7,7 @@
 //!   engine logits   --model m.gguf --prompt "..." [--top 10]   most likely next tokens: id, log-probability
 //!   engine bench    --model m.gguf [--profile 1 --ab pool|pin|kernels]  bandwidth, prefill + decode vs. the roofline
 //!   engine gpu-generate --model m.gguf --prompt "..."  (--features vulkan) whole forward pass on the GPU; gpu-bench: GPU vs CPU
-//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090 --gpu 1 (GPU reads prompts) --mmproj vision.gguf]
+//!   engine serve    --model m.gguf [--addr 127.0.0.1:7070 --max-seqs 8 --kv-mb 2048 --batch-tokens 256 --metrics-addr 127.0.0.1:9090 --gpu 1 (GPU reads prompts) --gpu-min 32 --mmproj vision.gguf]
 //!   engine gpu-info / gpu-test --model m.gguf      Vulkan prototype (build with --features vulkan)
 //!
 //! Common options: --json true (constrain output to one JSON object)  --draft small.gguf --spec-k 4 (speculative)  --mmproj vision.gguf --image square.ppm (with <image> in the prompt)  --ctx 2048  --threads N  --max-tokens 256  --temperature 0.7  --top-p 0.9  --seed 1
@@ -196,7 +196,7 @@ fn run() -> Result<()> {
             let max_tokens = params.max_tokens.min(ctx.saturating_sub(prompt.len()));
             tx.send(scheduler::Request { prompt, params: GenParams { max_tokens, ..params }, images, events })?;
             drop(tx);
-            scheduler::run(&model, &tok, &mut kv, rx, &scheduler::Config { max_seqs: 1, max_batch_tokens: 256 }, None);
+            scheduler::run(&model, &tok, &mut kv, rx, &scheduler::Config { max_seqs: 1, max_batch_tokens: 256, min_prefill: 32 }, None);
             for e in out {
                 match e {
                     scheduler::Event::Text(t) => print!("{t}"),
@@ -284,6 +284,7 @@ fn run() -> Result<()> {
             let cfg = scheduler::Config {
                 max_seqs: args.num("max-seqs", 8)?,
                 max_batch_tokens: args.num("batch-tokens", 256)?,
+                min_prefill: args.num("gpu-min", 32)?,
             };
             // Prometheus /metrics + /healthz on a side port; spans go to OTEL_EXPORTER_OTLP_ENDPOINT if set.
             if let Some(a) = args.get("metrics-addr") {

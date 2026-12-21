@@ -7,7 +7,6 @@ package main
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 )
 
 type Message struct {
@@ -145,16 +144,11 @@ func applyTemplate(t chatTemplate, msgs []Message) (string, error) {
 // ("<|im" + "_end|>"), so the client never sees a partial stop string.
 type stopFilter struct {
 	stops []string
-	hold  int
 	buf   string
 }
 
 func newStopFilter(stops []string) *stopFilter {
-	f := &stopFilter{stops: stops}
-	for _, s := range stops {
-		f.hold = max(f.hold, len(s)-1)
-	}
-	return f
+	return &stopFilter{stops: stops}
 }
 
 // Push adds text and returns what is safe to send, plus whether a stop string was hit.
@@ -171,13 +165,16 @@ func (f *stopFilter) Push(s string) (string, bool) {
 		f.buf = ""
 		return out, true
 	}
-	cut := len(f.buf) - f.hold
-	for cut > 0 && cut < len(f.buf) && !utf8.RuneStart(f.buf[cut]) {
-		cut-- // never split a multi-byte character
+	// Hold back only what could be the start of a stop string. Everything else goes out at once.
+	hold := 0
+	for _, st := range f.stops {
+		for n := min(len(st)-1, len(f.buf)); n > hold; n-- {
+			if strings.HasSuffix(f.buf, st[:n]) {
+				hold = n
+			}
+		}
 	}
-	if cut <= 0 {
-		return "", false
-	}
+	cut := len(f.buf) - hold
 	out := f.buf[:cut]
 	f.buf = f.buf[cut:]
 	return out, false

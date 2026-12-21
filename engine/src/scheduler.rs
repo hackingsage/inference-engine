@@ -38,6 +38,9 @@ pub struct Config {
     /// Tokens per forward pass. Long prompts are cut into chunks of at most this (chunked prefill),
     /// so one 2,000-token prompt can't freeze every other user's next token for seconds.
     pub max_batch_tokens: usize,
+    /// Fewer waiting prompt tokens than this stay on the CPU. Low = quicker short messages for one user;
+    /// high = fewer pauses for everyone else, because the CPU waits while the GPU reads.
+    pub min_prefill: usize,
 }
 
 // ANCHOR: prefill_hook
@@ -49,9 +52,6 @@ pub trait Prefill {
     /// them in `kv`. Returns how many tokens it did (at least one).
     fn prefill(&mut self, kv: &mut PagedKv, tokens: &[u32], start: usize, blocks: &[u32]) -> Result<usize>;
 }
-
-/// Fewer waiting prompt tokens than this aren't worth a trip to the GPU.
-const MIN_PREFILL: usize = 32;
 // ANCHOR_END: prefill_hook
 
 struct Seq {
@@ -66,6 +66,8 @@ struct Seq {
     /// Prefix hashes of the full blocks registered so far (block i covers tokens[16i..16i+16]).
     hashes: Vec<u64>,
     max_total: usize,
+    /// `Config::min_prefill`.
+    min_prefill: usize,
     sampler: Sampler,
     utf8: Utf8Stream,
     generated: usize,
@@ -86,7 +88,7 @@ enum Admit {
 /// means a running sequence can never run out of memory halfway; the cost is memory held for tokens
 /// that may never be generated. (vLLM allocates lazily and preempts instead: more throughput, more
 /// complexity.) Full blocks of the prompt that are already cached are shared, not recomputed.
-fn admit(model: &Model, kv: &mut PagedKv, r: Request) -> Admit {
+fn admit(model: &Model, kv: &mut PagedKv, min_prefill: usize, r: Request) -> Admit {
     let max_ctx = model.cfg.max_ctx;
     let reject = |r: Request, msg: String| {
         let _ = r.events.send(Event::Error(msg));
@@ -125,6 +127,7 @@ fn admit(model: &Model, kv: &mut PagedKv, r: Request) -> Admit {
         blocks,
         hashes,
         max_total: total,
+        min_prefill,
         utf8: Utf8Stream::default(),
         generated: 0,
         t_admit: Instant::now(),
@@ -144,7 +147,7 @@ impl Seq {
         // A `Prefill` gets token ids only, so it stops where the next picture starts.
         let text = self.tokens[at..].iter().take_while(|&&t| t & crate::vision::IMAGE_ID == 0).count();
         let n = (self.tokens.len() - 1).min(ctx).min(at + text).saturating_sub(at);
-        if n < MIN_PREFILL { 0 } else { n }
+        if n < self.min_prefill { 0 } else { n }
     }
 
     /// Where the CPU's share ends: after the next picture, if a `Prefill` can take over from there.
@@ -226,7 +229,7 @@ pub fn run(model: &Model, tok: &Tokenizer, kv: &mut PagedKv, rx: Receiver<Reques
         // 2. Admission, first come first served, while there are slots and KV blocks.
         while running.len() < cfg.max_seqs {
             let Some(r) = waiting.pop_front() else { break };
-            match admit(model, kv, r) {
+            match admit(model, kv, cfg.min_prefill, r) {
                 Admit::Run(s) => running.push(s),
                 Admit::Wait(r) => {
                     waiting.push_front(r);
@@ -349,6 +352,7 @@ mod tests {
             blocks: Vec::new(),
             hashes: Vec::new(),
             max_total: 172,
+            min_prefill: 32,
             utf8: Utf8Stream::default(),
             generated: 0,
             t_admit: Instant::now(),
@@ -436,7 +440,7 @@ mod tests {
                 })
                 .collect();
             drop(tx);
-            run(&model, &tok, &mut kv, rx, &Config { max_seqs: 4, max_batch_tokens: 64 }, left.map(|_| &mut fake as &mut dyn Prefill));
+            run(&model, &tok, &mut kv, rx, &Config { max_seqs: 4, max_batch_tokens: 64, min_prefill: 32 }, left.map(|_| &mut fake as &mut dyn Prefill));
             assert_eq!(fake.tokens > 0, left.is_some());
 
             for (i, erx) in outs.into_iter().enumerate() {
