@@ -86,6 +86,14 @@ const PROGRAMS: [(&[u8], u32, u32); 21] = [
 ];
 // ANCHOR_END: program
 
+// ANCHOR: cut
+/// How many of `steps` go into the next command buffer: at least `n`, then on to a step that starts with a
+/// barrier. That barrier also covers what the previous submit wrote; without one, a step could read old data.
+fn cut(steps: &[Step], n: usize) -> usize {
+    (n..steps.len()).find(|&i| steps[i].wait).unwrap_or(steps.len())
+}
+// ANCHOR_END: cut
+
 impl<'g> Program<'g> {
     fn new(gpu: &'g Gpu, spirv: &[u8], n_bindings: u32, push_words: u32) -> Result<Program<'g>> {
         let d = &gpu.device;
@@ -172,7 +180,7 @@ pub struct Opts {
     pub splits: u32,
     /// Store K and V as f16 (half the bytes and bandwidth of f32). Needs `splits > 0`.
     pub kv_f16: bool,
-    /// Tokens per batched-prefill submit (0 = no batched prefill: `prefill` is unavailable).
+    /// Tokens per batched-prefill chunk (0 = no batched prefill: `prefill` is unavailable).
     pub chunk: usize,
     /// Batched prefill rounds activations to int8 and uses the integer dot product instruction.
     /// Ignored (f32 is used) on a GPU without it.
@@ -190,6 +198,9 @@ impl Opts {
 /// Splits per (token, head) in prefill attention. A chunk already has chunk x n_heads independent
 /// rows, so a few splits are enough to even out the long rows at the end of the chunk.
 const PREFILL_SPLITS: u32 = 4;
+/// Command buffers per prefill chunk. Windows resets a GPU that spends about 2 s on one submit, and an 8B
+/// model needs longer than that for 128 tokens late in a long chat. Short submits also let games in between.
+const PREFILL_SUBMITS: usize = 8;
 // ANCHOR_END: opts
 
 // ANCHOR: gpu_model
@@ -203,7 +214,7 @@ pub struct GpuModel<'g, 'a> {
     embd: Weight<'a>,
     /// RoPE frequencies of the ordinary layers, and of those with a sliding window.
     rope_inv_freq: [Vec<f32>; 2],
-    /// Recorded command buffers (decode, then batched prefill if `opts.chunk > 0`) and their pools.
+    /// Recorded command buffers (decode, then batched prefill's parts if `opts.chunk > 0`) and their pools.
     cmds: Vec<vk::CommandBuffer>,
     pools: Vec<vk::DescriptorPool>,
     programs: Vec<Program<'g>>,
@@ -557,7 +568,12 @@ impl<'g, 'a> GpuModel<'g, 'a> {
         };
         gm.record(&steps)?;
         if chunk > 0 {
-            gm.record(&prefill)?;
+            let mut rest = &prefill[..];
+            while !rest.is_empty() {
+                let (part, later) = rest.split_at(cut(rest, prefill.len().div_ceil(PREFILL_SUBMITS)));
+                gm.record(part)?;
+                rest = later;
+            }
         }
         Ok(gm)
     }
@@ -673,7 +689,7 @@ impl<'g, 'a> GpuModel<'g, 'a> {
 
     // ANCHOR: prefill
     /// Batched prefill: put `tokens` (at positions start..) into the KV cache, `opts.chunk` tokens
-    /// per submit. No logits: run the prompt's last token through `forward` for those. Returns the
+    /// per round of submits. No logits: run the prompt's last token through `forward` for those. Returns the
     /// GPU time (timestamps) summed over the submits.
     pub fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<Duration> {
         let (chunk, dim) = (self.opts.chunk, self.cfg.dim);
@@ -692,9 +708,11 @@ impl<'g, 'a> GpuModel<'g, 'a> {
                 let cs: Vec<f32> = (0..part.len()).flat_map(|t| rope_cs(freqs, p0 + t)).collect();
                 self.bufs[buf].write_f32(&cs);
             }
-            // SAFETY: as in `forward`; `cmds[1]` exists because chunk > 0.
-            let t = unsafe { self.gpu.submit(self.cmds[1])? };
-            gpu_time += t.gpu.unwrap_or(t.wall);
+            for &cmd in &self.cmds[1..] {
+                // SAFETY: as in `forward`: every one of `cmds` is recorded, and each submit waits for the last.
+                let t = unsafe { self.gpu.submit(cmd)? };
+                gpu_time += t.gpu.unwrap_or(t.wall);
+            }
         }
         Ok(gpu_time)
     }
@@ -1030,6 +1048,14 @@ mod tests {
         "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
         "gemma-3-4b-it-Q4_K_M.gguf",
     ];
+
+    #[test]
+    fn prefill_is_cut_only_at_barriers() {
+        let steps: Vec<Step> = [1, 1, 0, 0, 1, 1, 0]
+            .map(|w| Step { op: Op::Add, bufs: vec![], groups: [1, 1], push: vec![], wait: w == 1 })
+            .into();
+        assert_eq!([1, 2, 4, 6, 7, 9].map(|n| cut(&steps, n)), [1, 4, 4, 7, 7, 7]);
+    }
 
     // ANCHOR: test
     /// GPU logits vs CPU logits over ~20 steps on real models. Needs a Vulkan device and the

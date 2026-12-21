@@ -157,13 +157,14 @@ decode steps exist:
 ```
 
 `twin` maps each decode activation buffer to a chunk-sized twin; anything not in the map (weights,
-norm vectors, the KV caches, `pos`) is shared between the two graphs. Two command buffers are
-recorded, decode and prefill, and they never run at the same time, so sharing is safe.
+norm vectors, the KV caches, `pos`) is shared between the two graphs. Decode and prefill are recorded
+separately and never run at the same time, so sharing is safe. (Prefill is recorded in eight parts. The
+"Common mistake" below explains why.)
 
 > [!IMPORTANT]
 > **Pause and predict**
 >
-> The prefill command buffer is recorded once, for a full chunk of 128 tokens. A 500-token prompt
+> The prefill graph is recorded once, for a full chunk of 128 tokens. A 500-token prompt
 > is 3 full chunks and one of 116. What goes wrong in the last chunk if the shaders don't know?
 
 Two things, one harmless and one not. Harmless: the mat-mats, norms and adds compute 12 rows of
@@ -203,9 +204,24 @@ That costs one decode step (10-30 ms) and saves an output-head path in the prefi
 > Windows watches every GPU job, and one that runs for more than about 2 seconds gets the device
 > reset (**TDR**, Timeout Detection and Recovery). A 512-token chunk of the 1.7B model is over 2 s
 > of work on this GPU, so the driver killed it. 128 and 256 gave the same throughput (162-169 vs
-> 154-182 tok/s, alternating), so the default is 128: around half a second per submit, with room
-> for a slower, hotter GPU. Linux has the same idea with different limits. Long GPU jobs should
-> always be split into submits of bounded size.
+> 154-182 tok/s, alternating), so the default became 128: around half a second per submit on this model.
+>
+> That wasn't the end of it. A small chunk is not a bound: a submit also grows with the model and with the
+> length of the chat. On an 8B model (Hermes 3, Q4_K_M), 128 tokens took 1.2 s at the start of a prompt. Much later in
+> a long chat the GPU was lost again, and halving the chunk only bought time: at position 3,200, even 64
+> tokens took 1.56 s. So now each chunk is cut by *layers* as well, into `PREFILL_SUBMITS = 8` command buffers.
+> The longest submit for the same prompt is 0.44 s, and a 3,445-token prompt gets its answer.
+
+Where may we cut? Each step says whether it needs a barrier, and that barrier waits for everything submitted before
+it, earlier command buffers included. A step without one was only safe next to its neighbours. So a new part always
+starts with a barrier:
+
+```rust,ignore
+{{#include ../../../engine/src/gpu/forward.rs:cut}}
+```
+
+Eight submits instead of one cost about 4% on a 2.2B model (median of two undisturbed pairs, 726 tokens). On the
+4B and 8B the laptop's changing speed hid any difference. Linux has the same kind of limit with other values.
 
 ## Long contexts: split the positions, then merge
 
